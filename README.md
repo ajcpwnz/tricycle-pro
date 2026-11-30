@@ -1,4 +1,4 @@
-# Tricycle Pro
+# Tricycle Pro – Charted Specs
 
 AI-driven, spec-first development workflow toolkit for [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
 
