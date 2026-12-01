@@ -1,7 +1,7 @@
 ---
 name: load-spec
 step: implement
-description: Load the spec named by the input
+description: Load the spec named by the input, or the spec from this session's /trc.plan
 required: true
 default_enabled: true
 order: 10
