@@ -10,7 +10,7 @@ trc is opt-in. A developer who never runs a trc command still works with the pro
 
 ```
 /trc.plan <request | ticket | spec>   →   spec (analysis, proposed solution, checklist), validated
-/trc.implement <spec>                 →   validation gate → work the checklist → lint/test → ship
+/trc.implement [spec]                 →   validation gate → work the checklist → lint/test → ship
 ```
 
 ## Quick Start
@@ -31,12 +31,14 @@ After init, open Claude Code and run:
 /trc.implement add-user-authentication
 ```
 
+In the same session, `/trc.implement` with no input uses the spec that `/trc.plan` stored. If the session has no such spec, or has more than one, it asks which spec to implement.
+
 ## Workflow Overview
 
 | Command | Input | What it does |
 |---------|-------|--------------|
 | `/trc.plan` | A request, a ticket id or URL, or a spec file | New work: enters plan mode (unless trivial), researches the code and the rules, writes the spec, validates it, stores it. An existing spec or a filled ticket is revalidated and fixed, never rewritten. |
-| `/trc.implement` | A spec id, ticket, or spec file | Validates the spec and stops on failure. Then works in a worktree (if configured), works the checklist item by item with proof, runs lint and tests, bumps the version and ships. |
+| `/trc.implement` | A spec id, ticket, or spec file. With no input, the spec that `/trc.plan` stored in this session. | Validates the spec and stops on failure. Then works in a worktree (if configured), works the checklist item by item with proof, runs lint and tests, bumps the version and ships. |
 | `/trc.audit` | File scope + criteria | `docs/audits/audit-*.md` report |
 | `/trc.constitution` | Principles | Project constitution |
 
@@ -167,7 +169,7 @@ Each command is assembled from **blocks**: markdown files with YAML frontmatter 
 
 | Block | Order | Required | Description |
 |-------|-------|----------|-------------|
-| `load-spec` | 10 | yes | Load the spec named by the input |
+| `load-spec` | 10 | yes | Load the spec named by the input, or the spec from this session's `/trc.plan` |
 | `validate-gate` | 15 | yes | Refuse to start on a failing spec |
 | `graphify-context` | 25 | no | Graphify briefing (runtime gate) |
 | `execute` | 30 | yes | Work the checklist, proving each item |
