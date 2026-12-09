@@ -433,7 +433,8 @@ unattended:
     rounds, return `status: "failed"` and put the reason in `worker_error`.
   - /trc.implement: run it through lint, tests and the version bump. Skip its
     push and worktree-cleanup sections: the orchestrator owns everything
-    remote.
+    remote. `/goal` does not exist in a sub-agent: do not stop for the
+    `/goal` line of its Goal section. Continue with the checklist.
 When both finish (lint + test green, version bumped), explicitly create a local
 git commit with `git add -A && git commit -m "<ticket-id>: <one-line>"`,
 capture the commit SHA, emit a final progress event, return a structured
@@ -488,6 +489,18 @@ HARD CONTRACT:
    stack test for user-facing changes. If any gate fails, do NOT commit; return
    `status: "failed"`.
 
+   GOAL CHECK: after /trc.implement and before the commit, run
+   `tricycle goal check <ticket-id> --json`. Put its exit code and its JSON
+   output in the report under `goal`.
+     - Exit 0 or 2: `status: "committed"` is permitted.
+     - Exit 1: do NOT commit. Return `status: "failed"`.
+     - Exit 2: the JSON names the pending items (skips, manual proofs). They
+       stay in `goal`. Do NOT put them in `open_questions`.
+     - Exit 3 (`spec.store: linear`): the goal gate is not available. Set
+       `goal` to null.
+   NEVER run `tricycle goal approve` or `tricycle goal reject`: only the user
+   decides a pending item.
+
 5. LOCAL-TESTING MARKER (project-local pre-push gate). If this project
    has a pre-push marker convention, the marker path is the branch's
    local-testing directory:
@@ -515,6 +528,7 @@ HARD CONTRACT:
        "files_changed": ["path/a", "path/b", ...],
        "lint_status": "pass" | "fail" | "skipped",
        "test_status": "pass" | "fail" | "skipped",
+       "goal":        null | {"exit": 0 | 1 | 2, "check": <JSON output of `tricycle goal check <ticket-id> --json`>},
        "worker_error": null | "<short error>",
        "open_questions": ["<forward-looking caveat>", ...],
        "summary":     "<one-paragraph human summary>"
@@ -640,6 +654,8 @@ Do these steps again and again until each ticket is terminal (`completed`,
    - It must contain at minimum: `ticket_id`, `status`, `branch`,
      `commit_sha`, `lint_status`, `test_status`, `summary`.
    - `status` must be exactly `"committed"` or `"failed"`.
+   - With `status: "committed"`, `goal.exit` must be 0 or 2. A null `goal` is
+     permitted only with `spec.store: linear`.
 
    If a check fails, treat the worker as failed with
    `worker_error: "malformed report"` and go to step 6b.
@@ -707,14 +723,26 @@ occurs when each ticket commits, not in ticket order. This has two results:
 Loop step 6b. Spawn no new worker. Let the running workers complete, and
 record their reports. Close the run only when no ticket is `in_progress`.
 
+0. **Run the goal check again** in the worktree of the worker. A worker
+   report is a claim. Skip this step with `spec.store: linear`.
+   ```bash
+   (cd "<worktree_path>" && tricycle goal check "<ticket-id>")
+   ```
+   - Exit 0: continue.
+   - Exit 2: keep each `PENDING` line for step 1.
+   - Exit 1: do not push. Mark the ticket failed and apply Scheduler Loop
+     step 6b.
+
 1. **Print one-line summary** to the user, derived from the worker's
    report:
    ```
    [<ticket-id>] <commit-sha-short> — <files-changed-count> files — lint:<status> test:<status>
    <one-paragraph summary from the report>
+   <each PENDING line of the goal check, if any>
 
    Push <ticket-id>? (yes / no)
    ```
+   With pending items, ask the user also to approve or reject each one.
 
 2. **Wait for the user's reply** in plain dialog. This is a normal user
    message — you read it from the conversation, not from any tool call.
@@ -727,6 +755,13 @@ record their reports. Close the run only when no ticket is `in_progress`.
    - Jump to `## Summary`.
 
 4. **On `yes`** (or any approval):
+
+   Pending goal items come first. Run `tricycle goal approve <ticket-id>
+   <item>...` or `tricycle goal reject <ticket-id> <item>...` in the worktree,
+   with the user's answer. NEVER run `tricycle goal approve` without the
+   user's answer for that item. A rejected item is open again: do not push,
+   and apply step 3. The `guard-goal-push.sh` hook blocks the push while the
+   check does not exit 0.
 
    a. **Pre-push marker (if applicable).** If this project has a local
       pre-push marker convention, ensure the marker file exists at the
@@ -837,7 +872,7 @@ The orchestrator's context MUST contain only:
 - The original user input
 - Ticket metadata (id, title, body)
 - Worker final reports (destructured fields only — branch, pr_url,
-  lint_status, test_status, open_questions, one-paragraph summary)
+  lint_status, test_status, goal, open_questions, one-paragraph summary)
 - Helper subcommand stdout when needed for decisions
 
 The orchestrator MUST NOT retain:

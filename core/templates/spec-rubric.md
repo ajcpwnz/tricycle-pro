@@ -30,6 +30,9 @@ Examples:
 - An implementation choice: a variable name, the file of a test, the position
   of text in a doc.
 - A checklist line with a weak proof, or an outcome with no line.
+- A checklist line with no id `C<n>`, or with a proof that is not in backticks
+  and not marked `verify(manual):`.
+- A manual proof that gives no reason.
 - A claim that the validator cannot check from the repository.
 
 When a finding is between the two, it is a handoff.
@@ -44,9 +47,11 @@ Do each check on the draft, with tools. Do not do it from memory.
 2. **Copies:** for each text or behavior that the solution changes, search the
    repository with `grep -rn`. Name each copy, or say which command regenerates
    it.
-3. **Coverage:** each outcome of the solution has a checklist line. The proof
-   is a test name, a command with its expected result, or an observed behavior.
-   Do not write a grep proof for each sentence of a doc.
+3. **Coverage:** each outcome of the solution has a checklist line with an id
+   `C<n>`. A runnable proof is the default: a shell command in backticks that
+   exits 0 when the outcome is true. A manual proof (`verify(manual):`) gives the
+   reason that no command proves the outcome. Do not write a grep proof for each
+   sentence of a doc.
 
 ## Size
 

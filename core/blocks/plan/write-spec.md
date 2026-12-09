@@ -17,9 +17,13 @@ choices.
   source files, the constraints, and what is out of scope.
 - **Proposed Solution:** the approach, each decision with the alternative it beat,
   and the risks.
-- **Checklist:** one line per outcome, each naming its proof. An outcome is
-  something a reviewer can observe ("the export endpoint returns 403 for a viewer").
-  An edit instruction ("change line 40") is not an outcome.
+- **Checklist:** one line per outcome, each with an id `C<n>` and its proof. An
+  outcome is something a reviewer can observe ("the export endpoint returns 403 for
+  a viewer"). An edit instruction ("change line 40") is not an outcome.
+  - A runnable proof is the default: `verify:` and a shell command in backticks
+    that exits 0 when the outcome is true.
+  - A manual proof uses `verify(manual):` and gives the reason that no command
+    proves the outcome. It waits for the user's approval.
 - **Open Questions:** must be empty before the spec can pass.
 - **Implementer Notes:** leave empty. Validation fills it.
 

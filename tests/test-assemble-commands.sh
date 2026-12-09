@@ -24,7 +24,7 @@ assemble "$TMP/none.yml" "$TMP/default"
   || fail "assembler must write exactly trc.plan.md and trc.implement.md, got: $(ls "$TMP/default")"
 [ "$(headings "$TMP/default/trc.plan.md")" = "## User Input|## Resolve the input|## Plan mode|## Graphify Context|## Research|## Write the spec|## Validation|## Store|" ] \
   || fail "default plan sections: $(headings "$TMP/default/trc.plan.md")"
-[ "$(headings "$TMP/default/trc.implement.md")" = "## User Input|## Load the spec|## Validation gate|## Graphify Context|## Work the checklist|## Lint and test|## Version bump|## Push, PR & Deploy|" ] \
+[ "$(headings "$TMP/default/trc.implement.md")" = "## User Input|## Load the spec|## Validation gate|## Goal|## Graphify Context|## Work the checklist|## Lint and test|## Version bump|## Push, PR & Deploy|" ] \
   || fail "default implement sections: $(headings "$TMP/default/trc.implement.md")"
 grep -q '^description: ' "$TMP/default/trc.plan.md" || fail "plan has no description frontmatter"
 grep -q 'trc-spec-validator' "$TMP/default/trc.plan.md" || fail "plan does not run the validator"
@@ -76,6 +76,23 @@ S=$(section "$I" "Validation gate")
 grep -qF 'does not see changes to the note' <<<"$S" && grep -qF 'patch tool of the `obsidian` server' <<<"$S" \
   || fail "implement gate has no obsidian text"
 section "$I" "Work the checklist" | grep -qF 'the note in obsidian mode' || fail "implement checklist does not mark the note"
+
+# Goal gate: `tricycle goal check` writes the boxes, not the implementer. Only
+# the user can start /goal, so the Goal section prints the line and stops.
+S=$(section "$I" "Goal")
+grep -qF 'tricycle goal start <spec id>' <<<"$S" && grep -qF 'only the user start' <<<"$S" \
+  && grep -qF 'in no code fence' <<<"$S" || fail "implement goal section does not hand the /goal line to the user"
+S=$(section "$I" "Work the checklist")
+grep -qF 'Never write `[x]`, `[ ]` or `[-]`' <<<"$S" && grep -qF 'tricycle goal skip' <<<"$S" \
+  && grep -qF 'trc-goal-verifier' <<<"$S" && grep -qF 'starts with `GOAL MET`' <<<"$S" \
+  || fail "implement checklist lets the implementer tick its own boxes"
+S=$(section "$I" "Push, PR & Deploy")
+grep -qF 'tricycle goal approve' <<<"$S" && grep -qF 'guard-goal-push.sh' <<<"$S" \
+  && grep -qF 'tricycle goal clear' <<<"$S" || fail "implement push section has no goal gate"
+section "$P" "Store" | grep -qF 'tricycle goal freeze <spec id>' || fail "plan store section does not freeze the baseline"
+G="$REPO_ROOT/core/agents/trc-goal-verifier.md"
+grep -q '^VERDICT: CLEAN | FINDINGS' "$G" && grep -q '^tools: Read, Grep, Glob, Bash$' "$G" \
+  || fail "goal verifier has no verdict line or is not read-only"
 S=$(section "$I" "Push, PR & Deploy")
 grep -qF 'stays in the vault' <<<"$S" && grep -qF 'spec.obsidian.done: move' <<<"$S" && grep -qF '<spec.dir>/done' <<<"$S" \
   || fail "implement cleanup has no obsidian text"
@@ -133,7 +150,7 @@ P=$(headings "$TMP/cfg/trc.plan.md"); I=$(headings "$TMP/cfg/trc.implement.md")
 case "$P" in *"## Plan mode"*) fail "disabled optional-by-default block still present: $P" ;; esac
 case "$P" in *"## Validation"*) ;; *) fail "required block was disabled: $P" ;; esac
 case "$P" in "## User Input|## Invocation of Divine Guidance|"*) ;; *) fail "enabled optional block missing or misordered: $P" ;; esac
-[ "$I" = "## User Input|## Load the spec|## Validation gate|## Worktree|## Graphify Context|## Work the checklist|## House Rules|## Lint and test|## QA Testing Gate|## Version bump|## Push, PR & Deploy|## Worktree Cleanup|" ] \
+[ "$I" = "## User Input|## Load the spec|## Validation gate|## Worktree|## Goal|## Graphify Context|## Work the checklist|## House Rules|## Lint and test|## QA Testing Gate|## Version bump|## Push, PR & Deploy|## Worktree Cleanup|" ] \
   || fail "implement with flags and custom block: $I"
 
 grep -qx 'model: opus' "$TMP/cfg/trc.plan.md" || fail "models.plan override ignored"

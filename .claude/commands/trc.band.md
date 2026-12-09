@@ -433,7 +433,8 @@ EXECUTE: run `/trc.<step-name> <issue-id>` for this issue, unattended.
     with the question.
   - implement: run it through lint, tests and the version bump. Skip its
     push and worktree-cleanup sections: the orchestrator owns everything
-    remote.
+    remote. `/goal` does not exist in a sub-agent: do not stop for the
+    `/goal` line of its Goal section. Continue with the checklist.
 
 HARD CONTRACT:
 
@@ -474,6 +475,18 @@ HARD CONTRACT:
    cannot fix it within the step, return `status: "failed"` with the
    failure output summarized — do NOT commit broken work.
 
+   GOAL CHECK during the implement step: before the commit, run
+   `tricycle goal check <issue-id> --json`. Put its exit code and its JSON
+   output in the report under `goal`.
+     - Exit 0 or 2: `status: "step_complete"` is permitted.
+     - Exit 1: do NOT commit. Return `status: "failed"`.
+     - Exit 2: the JSON names the pending items (skips, manual proofs). They
+       stay in `goal`. Do NOT put them in `questions` or `concerns`.
+     - Exit 3 (`spec.store: linear`): the goal gate is not available. Set
+       `goal` to null.
+   NEVER run `tricycle goal approve` or `tricycle goal reject`: only the user
+   decides a pending item.
+
 6. FINAL REPORT. Return exactly one structured JSON object as your final
    message, wrapped in ```json ... ``` fences:
      {
@@ -485,6 +498,7 @@ HARD CONTRACT:
        "commit_sha":  null | "<sha — non-null only after implement>",
        "lint_status": "pass" | "fail" | "skipped",
        "test_status": "pass" | "fail" | "skipped",
+       "goal":        null | {"exit": 0 | 1 | 2, "check": <JSON output of `tricycle goal check <issue-id> --json`>},
        "questions":   [ {"q": "<question>", "options": ["A", "B"], "context": "<why>"} ],
        "concerns":    ["<forward-looking caveat>", ...],
        "summary":     "<one paragraph: what this step produced>"
@@ -665,8 +679,11 @@ On every worker report:
 4. **Branch on status**:
    - `step_complete` with steps remaining → the issue shows up in
      `continue` on the next scheduler pass.
-   - `step_complete` on the final step → expect `commit_sha`. Record
-     `committed` and enter the Integration Protocol for this issue.
+   - `step_complete` on the final step → expect `commit_sha`, and
+     `goal.exit` 0 or 2. A null `goal` is permitted only with
+     `spec.store: linear`. Other `goal` values: treat the report as `failed`.
+     Record `committed` and enter the Integration Protocol for this issue.
+     Keep the pending items of `goal` for the approval gate.
    - `blocked` → Pause Protocol below.
    - `failed` → failure rule above.
 
@@ -733,7 +750,15 @@ When a sub-issue reaches `committed`:
    dependency-graph predecessors are merged. If predecessors are still in
    flight, leave the issue `committed` and continue the scheduler. Merge
    it when its turn comes.
-2. **Merge** (orchestrator, in the integration worktree, serially):
+2. **Run the goal check again** in the worktree of the worker, before the
+   merge. A worker report is a claim. Skip this with `spec.store: linear`.
+   ```bash
+   (cd "<worktree_path>" && tricycle goal check "<issue-id>")
+   ```
+   Exit 0 or 2: merge. Keep each `PENDING` line for the approval gate. Exit 1:
+   do not merge, and apply the failure rule of the Step Review Protocol.
+
+   **Merge** (orchestrator, in the integration worktree, serially):
    ```bash
    git -C ".worktrees/band-<PARENT-ID>" merge --no-ff "<branch>" \
      -m "band(<PARENT-ID>): merge <issue-id>"
@@ -778,9 +803,16 @@ When every issue is terminal and all merges are done:
      Will push:  band/TRI-200 (contains N merged sub-issue branches)
      PR:         band/TRI-200 → <push.pr_target>, one epic PR
      Sub-issues: <list with commit shas>
+     Pending:    <each PENDING line of the goal checks, with its sub-issue>
 
    Push the epic? (yes / no)
    ```
+   With pending goal items, ask the user also to approve or reject each one.
+   Run `tricycle goal approve <issue-id> <item>...` or `tricycle goal reject
+   <issue-id> <item>...` in the worktree of that sub-issue, with the user's
+   answer. NEVER run `tricycle goal approve` without the user's answer for
+   that item. A rejected item is open again: do not push. Fix forward as in
+   step 1, then ask again.
    **No remote mutation of any kind happens before this gate** — no
    pushes, no PRs, no Linear status changes that imply shipped. If the
    user wants per-sub-issue PRs instead of the single epic PR, they can

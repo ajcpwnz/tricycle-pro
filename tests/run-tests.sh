@@ -965,6 +965,33 @@ run_test "status with the obsidian store names the Obsidian vault" bash -c '
   ! echo "$out" | grep -q "in the tracker"
 '
 
+run_test "status counts only the Checklist section, and a skipped item as done" bash -c '
+  d=$(mktemp -d); mkdir -p "$d/docs/specs"; printf "project:\n  name: s\n" > "$d/tricycle.config.yml"
+  printf "# T\n\nStatus: draft\n\n- [x] outside\n\n## Checklist\n\n- [x] a\n- [-] b\n- [ ] c\n\n## Notes\n\n- [ ] outside\n" > "$d/docs/specs/X-1.md"
+  (cd "$d" && "'"$CLI"'" status) | grep -E "X-1 .* 2/3$" >/dev/null
+'
+
+run_test "status counts the whole file when there is no Checklist heading" bash -c '
+  d=$(mktemp -d); mkdir -p "$d/docs/specs"; printf "project:\n  name: s\n" > "$d/tricycle.config.yml"
+  printf "# T\n\nStatus: draft\n\n## Tasks\n\n- [x] a\n- [ ] b\n" > "$d/docs/specs/X-1.md"
+  (cd "$d" && "'"$CLI"'" status) | grep -E "X-1 .* 1/2$" >/dev/null
+'
+
+# ── Goal gate ──
+
+echo ""
+echo "Goal gate:"
+
+run_test "goal --help mentions goal" bash -c '
+  "'"$CLI"'" --help 2>&1 | grep -q "tricycle goal"
+'
+
+run_test "goal verdict comes from proofs and the frozen baseline (tests/test-goal.sh)" \
+  bash "$REPO_ROOT/tests/test-goal.sh"
+
+run_test "guard-goal-push blocks a push while the active goal is unmet (tests/test-goal-push-hook.sh)" \
+  bash "$REPO_ROOT/tests/test-goal-push-hook.sh"
+
 # ── chain-run.sh (TRI-27) ──
 
 echo ""

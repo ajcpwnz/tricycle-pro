@@ -46,8 +46,17 @@ One file (`core/templates/spec-template.md`). The spec says what to build and wh
 
 - **Analysis:** the problem, current behavior with `path:line` references, constraints, out of scope.
 - **Proposed Solution:** the approach, decisions with the alternatives they beat, risks.
-- **Checklist:** one line per outcome, each naming its proof. Outcomes, not edit instructions.
+- **Checklist:** one line per outcome, each with an id `C<n>` and its proof. Outcomes, not edit instructions. See [Goal gate](#goal-gate).
 - **Implementer Notes:** handoffs from the validator, for the implementer to resolve.
+
+A checklist item has an id and a proof. The box is `[ ]` (open), `[x]` (done) or `[-]` (skipped):
+
+```
+- [ ] C1 <outcome> — verify: `<shell command>`
+- [ ] C2 <outcome> — verify(manual): <observed behavior>
+```
+
+A runnable proof in backticks is the default. A manual proof (`verify(manual):`) needs the user's approval.
 
 Where it lives is set by `spec.store`:
 
@@ -84,6 +93,17 @@ spec:
     done: stay           # stay | move
 ```
 
+### Goal gate
+
+The implementer cannot tick its own boxes. `tricycle goal check <id>` runs each proof again and writes the boxes itself.
+
+- **Baseline:** `/trc.plan` runs `tricycle goal freeze <id>`. The check fails if a baseline item is missing or its text changed.
+- **Arm `/goal`:** with `goal.enabled: true`, `/trc.implement` stops after its prerequisites and prints a `/goal ...` line. Submit that line: Claude Code lets only the user start `/goal`.
+- **Skips:** the only grounds are `gone` (the target no longer exists) and `covered-by:<item>` (the proof of another item covers it). Each skip needs a proof that exits 0, and the user's approval. A manual proof also waits for the user.
+- **Verifier:** the `trc-goal-verifier` agent reads the spec and the diff before the last check. Each finding becomes a new item.
+- **Push:** the `guard-goal-push.sh` hook blocks `git push` and `gh pr create` while the check of the active goal does not exit 0.
+- **Limits:** `spec.store: linear` is not supported (exit 3). The baseline file is on disk: a changed baseline shows as a different `base=` hash.
+
 ### Validation
 
 The `trc-spec-validator` agent (installed to `.claude/agents/`) reads the spec and the code with no context from the session that wrote it, and returns PASS or FAIL. The writer and the validator use one rubric, `core/templates/spec-rubric.md` (installed to `.trc/templates/`). Each finding is a `blocker` or a `handoff`:
@@ -106,14 +126,14 @@ Without a plugin, its part does nothing: `.caveman.json` is inert and `style-gat
 
 ### Models and workers
 
-`/trc.implement` hands self-contained checklist items and long test runs to worker subagents. The workers report back the diff summary and the evidence, so the main context stays slim. It re-checks every worker's proof itself before marking an item done.
+`/trc.implement` hands self-contained checklist items and long test runs to worker subagents. The workers report back the diff summary and the evidence, so the main context stays slim. It re-runs every worker's proof itself. Only `tricycle goal check` marks an item done.
 
 ```yaml
 models:              # Claude Code aliases: fable, opus, sonnet, haiku
   plan: fable        # /trc.plan (default fable)
   implement: opus    # /trc.implement (default opus)
   workers: opus      # implement's worker subagents (default opus)
-  validator: opus    # trc-spec-validator (default opus)
+  validator: opus    # trc-spec-validator and trc-goal-verifier (default opus)
 ```
 
 ### Orchestrators
@@ -161,7 +181,7 @@ Each command is assembled from **blocks**: markdown files with YAML frontmatter 
 | `research` | 30 | yes | Ground the spec in the code and the rules |
 | `write-spec` | 40 | yes | Fill the spec template |
 | `validate` | 50 | yes | Fix blockers and revalidate, hand the rest to the implementer |
-| `store-spec` | 60 | yes | Write to the repo, the tracker or the Obsidian vault |
+| `store-spec` | 60 | yes | Write to the repo, the tracker or the Obsidian vault. Freeze the goal baseline |
 
 **Implement:**
 
@@ -169,6 +189,7 @@ Each command is assembled from **blocks**: markdown files with YAML frontmatter 
 |-------|-------|----------|-------------|
 | `load-spec` | 10 | yes | Load the spec named by the input |
 | `validate-gate` | 15 | yes | Refuse to start on a failing spec |
+| `goal` | 22 | yes | Start the goal gate. With `goal.enabled`, hand the user the `/goal` line |
 | `graphify-context` | 25 | no | Graphify briefing (runtime gate) |
 | `execute` | 30 | yes | Work the checklist, proving each item |
 | `test` | 40 | yes | Configured lint and test until green |
@@ -359,12 +380,27 @@ tricycle generate <target>          # Generate files (claude-md, settings, mcp, 
                                     # mcp also asks the Obsidian layout questions once
 tricycle skills list                # List installed skills and their status
 tricycle status [<spec id>] [--json]  # Spec status and checklist progress
+tricycle goal freeze <id>           # Give ids to the checklist items, write .trc/goal/<id>.baseline
+tricycle goal start <id>            # Mark the spec as the active goal, print the /goal line
+tricycle goal check <id> [--json]   # Run each proof again, write the boxes, print the verdict
+tricycle goal add <id> "<outcome>" --verify "<cmd>" | --manual "<text>"   # Append an item
+tricycle goal skip <id> <item> --ground gone|covered-by:<item> --proof "<cmd>"   # Skip a moot item
+tricycle goal approve|reject <id> <item>...   # Record the user's decision on a skip or a manual proof
+tricycle goal clear                 # Remove the active-goal mark
 tricycle update [--dry-run]         # Overwrite core files, remove dropped ones, re-assemble
 tricycle dogfood [--yes]            # Mirror core/ into this repo, remove dropped copies (tricycle-pro only)
 tricycle update-self                # Update CLI itself
 tricycle validate                   # Validate configuration
 tricycle graphify <sub>             # Manage optional graphify integration
 ```
+
+The last line of `tricycle goal check` is the verdict:
+
+| Last line | Exit | Meaning |
+|-----------|------|---------|
+| `GOAL MET <id> base=<hash> head=<sha>` | 0 | Each item is done. |
+| `GOAL MET, <n> PENDING USER <id> ...` | 2 | Skips or manual proofs wait for the user. |
+| `GOAL NOT MET <id> ... open=<n>` | 1 | An item is open, or a baseline item is missing or changed. |
 
 ## Generated Files Are Never Hand-Edited
 
@@ -416,12 +452,18 @@ worktree:
 band:
   max_parallel: 3                 # /trc.band: max concurrent sub-issue workers (1-8)
 
+goal:
+  enabled: false                  # true: /trc.implement stops and prints the /goal line for the user
+  proof_timeout: 600              # seconds for one proof command
+  push_guard: true                # guard-goal-push.sh blocks push and PR while the check does not exit 0
+
 push:
   require_approval: true
   require_lint: true
   require_tests: true
   pr_target: main
   merge_strategy: squash
+  watch_ci: false                 # true: watch the PR checks, each failed check becomes a goal item
 
 constitution:
   root: .trc/memory/constitution.md
@@ -450,7 +492,7 @@ style:                            # optional; each part works only when its plug
   artifacts: ste-short            # injects the ste-short skill and registers style-gate (flags, never blocks)
 ```
 
-Core hooks: `guard-main-checkout` (when `worktree.enabled`), `rename-on-kickoff`, `graphify-refresh-on-kickoff`, `session-context`, `style-gate` (when `style.artifacts: ste-short`). Repo hook scripts live in `.claude/hooks/` next to them. `tricycle update` never touches a file that core does not ship.
+Core hooks: `guard-main-checkout` (when `worktree.enabled`), `rename-on-kickoff`, `graphify-refresh-on-kickoff`, `session-context`, `style-gate` (when `style.artifacts: ste-short`), `guard-goal-push` (unless `goal.push_guard: false`). Repo hook scripts live in `.claude/hooks/` next to them. `tricycle update` never touches a file that core does not ship.
 
 ## Local Config Overrides
 
@@ -622,7 +664,7 @@ tricycle-pro/
 │   ├── tricycle              # CLI entry point
 │   └── lib/                  # CLI libraries (yaml, json, helpers, templates, assembly)
 ├── core/
-│   ├── agents/               # Subagents (trc-spec-validator)
+│   ├── agents/               # Subagents (trc-spec-validator, trc-goal-verifier)
 │   ├── blocks/               # Block source files
 │   │   ├── plan/             # /trc.plan blocks
 │   │   ├── implement/        # /trc.implement blocks
@@ -635,7 +677,7 @@ tricycle-pro/
 ├── modules/                  # Optional modules (worktree, qa, ci-watch, mcp, memory)
 ├── presets/                  # Starter configs (single-app, nextjs-prisma, etc.)
 ├── generators/               # CLAUDE.md section templates
-├── docs/                     # Audit reports, retired designs
+├── docs/                     # Audit reports, specs
 └── specs/                    # Dogfooding artifacts (see below)
 ```
 
