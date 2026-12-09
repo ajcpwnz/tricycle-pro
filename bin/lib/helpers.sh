@@ -30,6 +30,11 @@ sha256_file() {
   $SHA_CMD "$1" | cut -c1-16
 }
 
+# The full hash of the file's bytes. The manifest holds this form.
+sha256_full() {
+  $SHA_CMD "$1" | cut -c1-64
+}
+
 # The checksum that older versions wrote for an installed file: the hash of
 # the content with the trailing newlines removed. Only read, never written.
 sha256_legacy() {
@@ -380,23 +385,19 @@ lock_remove() {
   LOCK_FILES=$(echo "$LOCK_FILES" | awk -F'\t' -v p="$1" '$1 != p' | sed '/^$/d')
 }
 
+# Set the checksum of a path. An entry that exists keeps its place.
 lock_set() {
   local filepath="$1" checksum="$2"
-  local new_entry
-  new_entry=$(printf '%s\t%s' "$filepath" "$checksum")
 
   if [ -z "$LOCK_FILES" ]; then
-    LOCK_FILES="$new_entry"
+    LOCK_FILES=$(printf '%s\t%s' "$filepath" "$checksum")
     return
   fi
 
-  local filtered
-  filtered=$(echo "$LOCK_FILES" | awk -F'\t' -v p="$filepath" '$1 != p' | sed '/^$/d')
-  if [ -z "$filtered" ]; then
-    LOCK_FILES="$new_entry"
-  else
-    LOCK_FILES="${filtered}"$'\n'"${new_entry}"
-  fi
+  LOCK_FILES=$(printf '%s\n' "$LOCK_FILES" | awk -F'\t' -v OFS='\t' -v p="$filepath" -v c="$checksum" '
+    $1 == p { if (!done) print p, c; done = 1; next }
+    NF { print }
+    END { if (!done) print p, c }')
 }
 
 # The lock checksum of a path, or nothing.
@@ -404,23 +405,208 @@ lock_get() {
   printf '%s\n' "$LOCK_FILES" | awk -F'\t' -v p="$1" '$1 == p { v = $2 } END { printf "%s", v }'
 }
 
-# ─── Local edits and backups ─────────────────────────────────────────────────
-# A local edit is a file on disk whose content does not match its lock
-# checksum. A checksum in the legacy form also counts as a match. A file with
-# no lock entry counts as a local edit, because nothing says it is unchanged.
+# ─── Manifest ────────────────────────────────────────────────────────────────
+# bin/manifest.sums holds the sha256 of every file version that the toolkit
+# released, one per line. bin/build-manifest.sh writes it.
 
-file_edited() { # <rel path>
-  local rel="$1" cs
-  [ -f "$CWD/$rel" ] || return 1
+MANIFEST_STATE=""
+MANIFEST_DATA=""
+
+manifest_file() { printf '%s' "$TOOLKIT_ROOT/bin/manifest.sums"; }
+
+# Read the manifest once. A missing manifest gives one warning line.
+manifest_load() {
+  [ -z "$MANIFEST_STATE" ] || return 0
+  local f
+  f=$(manifest_file)
+  if [ -f "$f" ]; then
+    MANIFEST_DATA=$'\n'"$(cat "$f")"$'\n'
+    MANIFEST_STATE="ok"
+  else
+    MANIFEST_STATE="missing"
+    echo "  Warning: $f is missing. Each changed file with no lock record counts as a local edit." >&2
+  fi
+}
+
+manifest_has() { # <full sha256>
+  manifest_load
+  [ "$MANIFEST_STATE" = "ok" ] || return 1
+  case "$MANIFEST_DATA" in *$'\n'"$1"$'\n'*) return 0 ;; esac
+  return 1
+}
+
+# ─── File states ─────────────────────────────────────────────────────────────
+# A file at a path that trc manages has one state:
+#   same      identical to the file that trc writes now;
+#   pristine  trc can prove that it wrote this content;
+#   local     all other content. trc never writes to it and never removes it.
+# The proofs for pristine:
+#   a. the sha256 is in the manifest. An empty file is never proven this way;
+#   b. the checksum is the lock checksum of the path (also in the legacy form);
+#   c. an assembled command is the assembly of the project's current blocks
+#      and config;
+#   d. a skill SOURCE file holds only the lines that trc generates.
+# Only `tricycle update --take` replaces or removes a local file.
+
+# PRE_ASSEMBLE_DIR: where proof c builds the assembly of the current blocks.
+# The caller sets it before the first block changes. Empty: no proof c.
+PRE_ASSEMBLE_DIR=""
+
+assembled_reproduces() { # <rel path>
+  local name
+  case "$1" in
+    .claude/commands/trc.plan.md|.claude/commands/trc.implement.md) name="root/${1##*/}" ;;
+    .trc/local/commands/trc.plan.md|.trc/local/commands/trc.implement.md) name="local/${1##*/}" ;;
+    *) return 1 ;;
+  esac
+  [ -n "$PRE_ASSEMBLE_DIR" ] && [ -d "$CWD/.trc/blocks" ] || return 1
+  if [ ! -e "$PRE_ASSEMBLE_DIR/.done" ]; then
+    mkdir -p "$PRE_ASSEMBLE_DIR/root" "$PRE_ASSEMBLE_DIR/local"
+    : > "$PRE_ASSEMBLE_DIR/.done"
+    (
+      DRY_RUN=0
+      POSITIONALS=()
+      ASSEMBLE_BLOCKS_DIR="$CWD/.trc/blocks"
+      ASSEMBLE_OUTPUT_DIR="$PRE_ASSEMBLE_DIR/root"
+      ASSEMBLE_LOCAL_OUTPUT_DIR="$PRE_ASSEMBLE_DIR/local"
+      cmd_assemble
+    ) >/dev/null 2>&1 && : > "$PRE_ASSEMBLE_DIR/.ok"
+  fi
+  cmp -s "$PRE_ASSEMBLE_DIR/$name" "$CWD/$1"
+}
+
+# A SOURCE file with only the lines that generate_source_file writes.
+source_file_generated() { # <file>
+  awk '
+    NR == 1 && /^origin: [^ ]/ { next }
+    NR == 2 && /^commit: [0-9a-f]+$/ { c = 1; next }
+    NR == 2 + c && /^installed: [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ { i = 1; next }
+    NR == 3 + c && i && /^checksum: [0-9a-f]+$/ { k = 1; next }
+    { bad = 1 }
+    END { exit (bad || !k || NR != 3 + c) ? 1 : 0 }
+  ' "$1"
+}
+
+# content_pristine <rel path> — status 0 when a proof holds for the file.
+content_pristine() {
+  local rel="$1" f="$CWD/$1" full cs
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  full=$(sha256_full "$f")
   cs=$(lock_get "$rel")
-  [ -n "$cs" ] || return 0
-  [ "$(sha256_file "$CWD/$rel")" = "$cs" ] && return 1
-  [ "$(sha256_legacy "$CWD/$rel")" = "$cs" ] && return 1
+  if [ -n "$cs" ]; then
+    [ "${full:0:16}" = "$cs" ] && return 0
+    [ "$(sha256_legacy "$f")" = "$cs" ] && return 0
+  fi
+  if [ -s "$f" ] && manifest_has "$full"; then return 0; fi
+  if assembled_reproduces "$rel"; then return 0; fi
+  case "$rel" in
+    .claude/skills/*/SOURCE) if source_file_generated "$f"; then return 0; fi ;;
+  esac
+  return 1
+}
+
+# file_state <rel path> [<new file>] — set FILE_STATE to absent, same, pristine
+# or local. A symlink or a directory at the path is local.
+FILE_STATE=""
+file_state() {
+  local f="$CWD/$1" new="${2:-}"
+  if [ -L "$f" ] || [ -d "$f" ]; then FILE_STATE="local"; return 0; fi
+  if [ ! -e "$f" ]; then FILE_STATE="absent"; return 0; fi
+  if [ -n "$new" ] && cmp -s "$new" "$f"; then FILE_STATE="same"; return 0; fi
+  if content_pristine "$1"; then FILE_STATE="pristine"; else FILE_STATE="local"; fi
   return 0
 }
 
+# ─── Kept files, incoming copies, take ───────────────────────────────────────
+
+INCOMING_DIR=".trc/local/incoming"
+KEPT_COUNT=0
+# `tricycle update --take <path>...` and `--take-all` set these.
+TAKE_ALL=0
+TAKE_PATHS=()
+# The backup path of the local file that the last may_replace call gave up.
+TOOK_FROM=""
+
+take_wanted() { # <rel path>
+  [ "$TAKE_ALL" -eq 1 ] && return 0
+  local p
+  for p in ${TAKE_PATHS[@]+"${TAKE_PATHS[@]}"}; do
+    [ "$p" = "$1" ] && return 0
+  done
+  return 1
+}
+
+# keep_local <rel path> <new file or ""> [<reason>] — leave the local file as
+# it is. With a new file, write it to .trc/local/incoming/<rel path>.
+keep_local() {
+  local rel="$1" new="${2:-}" why="${3:-trc no longer ships this file}" inc
+  KEPT_COUNT=$((KEPT_COUNT + 1))
+  if [ -z "$new" ]; then
+    info "KEPT $rel (local edit, $why)"
+    return 0
+  fi
+  inc="$INCOMING_DIR/$rel"
+  if ! cmp -s "$new" "$CWD/$inc"; then
+    mkdir -p "$(dirname "$CWD/$inc")"
+    cp "$new" "$CWD/$inc.tmp.$$"
+    case "$rel" in *.sh) chmod +x "$CWD/$inc.tmp.$$" ;; esac
+    mv -f "$CWD/$inc.tmp.$$" "$CWD/$inc"
+  fi
+  info "KEPT $rel (local edit, new version in $inc)"
+  if [ "$rel" = ".claude/settings.json" ]; then
+    info "     Claude Code does not register the new hooks until you take or merge $inc."
+  fi
+  return 0
+}
+
+# Remove the incoming copy of a path that is not local now.
+incoming_clear() { # <rel path>
+  local inc="$CWD/$INCOMING_DIR/$1" d
+  [ -e "$inc" ] || return 0
+  rm -f "$inc"
+  d=$(dirname "$inc")
+  while [ "$d" != "$CWD/.trc/local" ] && [ "$d" != "$CWD" ] && rmdir "$d" 2>/dev/null; do d=$(dirname "$d"); done
+  return 0
+}
+
+# may_replace <rel path> <new file or ""> [<reason>] — status 0 when the caller
+# may write or remove the file: it is absent, same or pristine, or the user
+# takes the new version (the old file is saved first, TOOK_FROM names the
+# copy). Status 1: the file is local and stays.
+may_replace() {
+  TOOK_FROM=""
+  file_state "$1" "${2:-}"
+  case "$FILE_STATE" in absent|same|pristine) return 0 ;; esac
+  if take_wanted "$1" && [ -f "$CWD/$1" ]; then
+    backup_file "$1"
+    TOOK_FROM="$BACKUP_LAST"
+    return 0
+  fi
+  keep_local "$@"
+  return 1
+}
+
+# The line for a file that was written: TOOK after a take, else WRITE.
+report_write() { # <rel path>
+  if [ -n "$TOOK_FROM" ]; then
+    info "TOOK $1 (old file saved to $TOOK_FROM)"
+    TOOK_FROM=""
+  else
+    info "WRITE $1"
+  fi
+}
+
+kept_hints() {
+  [ "$KEPT_COUNT" -gt 0 ] || return 0
+  echo "See the difference: diff <path> $INCOMING_DIR/<path>"
+  echo "Take the new version: tricycle update --take <path>"
+  echo ""
+}
+
+# ─── Lock scan and backups ───────────────────────────────────────────────────
+
 # lock_scan — compare every lock-tracked file on disk with its lock checksum.
-# Prints "EDIT\t<path>" for a local edit, and "LEGACY\t<path>\t<checksum>" for
+# Prints "EDIT\t<path>" for a file that differs, and "LEGACY\t<path>\t<checksum>" for
 # an unchanged file whose lock checksum has the legacy form.
 lock_scan() {
   [ -n "$LOCK_FILES" ] || return 0
@@ -468,6 +654,7 @@ BACKUP_LAST=""
 
 # backup_file <rel path> — copy the file to .trc/local/backup/<UTC stamp>/<rel
 # path>. One stamp per run. Sets BACKUP_LAST to the copy's relative path.
+# Only a take (`tricycle update --take`) calls it.
 backup_file() {
   local rel="$1"
   [ -f "$CWD/$rel" ] || return 0
@@ -489,8 +676,9 @@ skill_checksum() {
   sha256_str "$combined"
 }
 
+# generate_source_file <skill dir> <origin> [<commit>] [<out file>]
 generate_source_file() {
-  local skill_dir="$1" origin="$2" commit="${3:-}"
+  local skill_dir="$1" origin="$2" commit="${3:-}" out="${4:-$1/SOURCE}"
   local cs
   cs=$(skill_checksum "$skill_dir")
   {
@@ -498,7 +686,45 @@ generate_source_file() {
     [ -n "$commit" ] && printf 'commit: %s\n' "$commit"
     printf 'installed: %s\n' "$(date +%Y-%m-%d)"
     printf 'checksum: %s\n' "$cs"
-  } > "$skill_dir/SOURCE"
+  } > "$out"
+}
+
+# skill_source_stale <skill dir> <origin> <files written> <files kept> —
+# status 0 when SOURCE needs new content. A skill with a kept local file keeps
+# its SOURCE, so `tricycle skills list` shows the skill as modified.
+skill_source_stale() {
+  [ -f "$1/SOURCE" ] || return 0
+  [ "$4" -eq 0 ] || return 1
+  [ "$3" -eq 0 ] || return 0
+  [ "$(source_get "$1/SOURCE" checksum)" = "$(skill_checksum "$1")" ] || return 0
+  [ "$(source_get "$1/SOURCE" origin)" = "$2" ] || return 0
+  return 1
+}
+
+# skill_source_write <dest rel skill dir> <origin> <commit> <commit dir>
+#   <files written> <files kept> — write SOURCE when it is stale. A local
+# SOURCE stays. <commit dir>: take the commit from this git directory.
+skill_source_write() {
+  local rel="$1/SOURCE" dir="$CWD/$1" commit="$3" tmp
+  [ -d "$dir" ] || return 0
+  if skill_source_stale "$dir" "$2" "$5" "$6"; then
+    if [ -z "$commit" ] && [ -n "$4" ]; then
+      commit=$(git -C "$4" rev-parse HEAD 2>/dev/null || true)
+    fi
+    tmp=$(mktemp "${TMPDIR:-/tmp}/tricycle-source-XXXXXX")
+    generate_source_file "$dir" "$2" "$commit" "$tmp"
+    if may_replace "$rel" "$tmp"; then
+      cp "$tmp" "$dir/SOURCE.tmp.$$"
+      mv -f "$dir/SOURCE.tmp.$$" "$dir/SOURCE"
+      lock_set "$rel" "$(sha256_file "$dir/SOURCE")"
+      incoming_clear "$rel"
+      report_write "$rel"
+    fi
+    rm -f "$tmp"
+  elif content_pristine "$rel"; then
+    lock_set "$rel" "$(sha256_file "$dir/SOURCE")"
+  fi
+  return 0
 }
 
 source_get() {
@@ -528,55 +754,37 @@ install_skills() {
     skill_path="${skill_path%/}"
     skill_name=$(basename "$skill_path")
 
-    # Skip disabled
+    # Skip disabled. `update` removes the files of a disabled skill that trc
+    # installed (update_plan lists them). A repo's own copy stays.
     if echo "$disabled" | grep -q " ${skill_name} "; then
       info "SKIP .claude/skills/$skill_name (disabled)"
-      # A disabled skill that trc installed is removed; a repo's own copy stays.
-      if [ -d "$CWD/$dest_rel_base/$skill_name" ]; then
-        if lock_has "$dest_rel_base/$skill_name/SKILL.md"; then
-          local bp
-          while IFS=$'\t' read -r bp _; do
-            case "$bp" in
-              "$dest_rel_base/$skill_name/"*)
-                if file_edited "$bp"; then
-                  backup_file "$bp"
-                  info "REMOVE $bp (local edit saved to $BACKUP_LAST)"
-                fi ;;
-            esac
-          done <<< "$LOCK_FILES"
-          rm -rf "${CWD:?}/$dest_rel_base/$skill_name"
-          LOCK_FILES=$(echo "$LOCK_FILES" | awk -F'\t' -v p="$dest_rel_base/$skill_name/" 'index($1, p) != 1' | sed '/^$/d')
-          info "REMOVE $dest_rel_base/$skill_name (disabled)"
-        else
-          info "NOTICE: $dest_rel_base/$skill_name is disabled but is not managed by trc; it stays"
-        fi
+      if [ -d "$CWD/$dest_rel_base/$skill_name" ] \
+         && ! printf '%s\n' "$LOCK_FILES" | grep -q "^$dest_rel_base/$skill_name/"; then
+        info "NOTICE: $dest_rel_base/$skill_name is disabled but is not managed by trc; it stays"
       fi
       continue
     fi
 
-    # SOURCE is always regenerated below with run-specific content (date,
-    # commit), so never install core's copy: installing it would lock a
-    # checksum the regeneration immediately invalidates, leaving SOURCE
-    # permanently "locally modified" in every consumer repo.
+    # SOURCE holds run-specific content (date, commit), so core's copy is
+    # never installed. skill_source_write generates it.
     install_dir "$skill_path" "$dest_rel_base/$skill_name" SOURCE
-
-    # Generate SOURCE for vendored skills
-    local dest_skill="$CWD/$dest_rel_base/$skill_name"
-    if [ -d "$dest_skill" ]; then
-      # SOURCE changes only when the skill content changes, so an update with
-      # no new skill content leaves it as it is. The commit is the toolkit's.
-      if [ "$(source_get "$dest_skill/SOURCE" checksum 2>/dev/null)" != "$(skill_checksum "$dest_skill")" ] \
-         || [ "$(source_get "$dest_skill/SOURCE" origin 2>/dev/null)" != "vendored:core/skills/$skill_name" ]; then
-        local commit=""
-        commit=$(git -C "$skill_path" rev-parse HEAD 2>/dev/null || true)
-        generate_source_file "$dest_skill" "vendored:core/skills/$skill_name" "$commit"
-        info "WRITE $dest_rel_base/$skill_name/SOURCE"
-      fi
-      # Lock SOURCE as it is, so it reads as clean on the next run.
-      lock_set "$dest_rel_base/$skill_name/SOURCE" \
-        "$(sha256_file "$dest_skill/SOURCE")"
-    fi
+    skill_source_write "$dest_rel_base/$skill_name" "vendored:core/skills/$skill_name" "" "$skill_path" \
+      "$INSTALL_DIR_WROTE" "$INSTALL_DIR_KEPT"
   done
+}
+
+# install_external_skill <src dir> <dest rel skill dir> <source uri> <commit>
+# Each file goes through install_file, so a local edit stays.
+install_external_skill() {
+  local src="$1" rel="$2" f wrote=0 kept=0
+  while IFS= read -r f; do
+    install_file "$f" "$rel/${f#"$src"/}"
+    case "$INSTALL_RESULT" in
+      written) wrote=$((wrote + 1)) ;;
+      kept) kept=$((kept + 1)) ;;
+    esac
+  done < <(find "$src" -type f ! -name SOURCE ! -path '*/.git/*' | sort)
+  skill_source_write "$rel" "$3" "$4" "" "$wrote" "$kept"
 }
 
 fetch_external_skill() {
@@ -634,17 +842,9 @@ fetch_external_skill() {
         return 1
       fi
 
-      local dest_skill="$CWD/$dest_base/$skill_name"
-      mkdir -p "$dest_skill"
-      cp -R "$tmpdir/$skill_path"/* "$dest_skill/" 2>/dev/null || true
-      cp -R "$tmpdir/$skill_path"/.* "$dest_skill/" 2>/dev/null || true
-
       local commit
       commit=$(git -C "$tmpdir" rev-parse HEAD 2>/dev/null || echo "")
-      generate_source_file "$dest_skill" "$source_uri" "$commit"
-      lock_set "$dest_base/$skill_name/SOURCE" \
-        "$(sha256_file "$dest_skill/SOURCE")" "false"
-      info "WRITE $dest_base/$skill_name/SOURCE"
+      install_external_skill "$tmpdir/$skill_path" "$dest_base/$skill_name" "$source_uri" "$commit"
 
       rm -rf "$tmpdir"
       ;;
@@ -660,16 +860,8 @@ fetch_external_skill() {
         return 1
       fi
 
-      local dest_skill="$CWD/$dest_base/$skill_name"
-      mkdir -p "$dest_skill"
-      cp -R "$src_path"/* "$dest_skill/" 2>/dev/null || true
-      cp -R "$src_path"/.* "$dest_skill/" 2>/dev/null || true
-
-      generate_source_file "$dest_skill" "$source_uri" ""
-      lock_set "$dest_base/$skill_name/SOURCE" \
-        "$(sha256_file "$dest_skill/SOURCE")" "false"
       info "FETCH local:$path"
-      info "WRITE $dest_base/$skill_name/SOURCE"
+      install_external_skill "$src_path" "$dest_base/$skill_name" "$source_uri" ""
       ;;
     *)
       error "Unknown skill source scheme: $scheme (expected github: or local:)"
@@ -681,24 +873,48 @@ fetch_external_skill() {
 
 # ─── File Installation ───────────────────────────────────────────────────────
 
+# install_file <src> <dest rel path> [proven|take]
+# Write the file, unless the file at the path is local. Then the local file
+# stays and the new version goes to .trc/local/incoming/. Sets INSTALL_RESULT
+# to same, written or kept.
+#   proven  the caller's plan found the file absent or pristine;
+#   take    the user takes the new version. The local file is saved first.
+INSTALL_RESULT=""
 install_file() {
-  local src="$1" dest_rel="$2"
+  local src="$1" dest_rel="$2" mode="${3:-}"
   local dest="$CWD/$dest_rel"
-  local checksum saved=""
+  local checksum
 
   checksum=$(sha256_file "$src")
 
   # An identical file is not rewritten.
-  if cmp -s "$src" "$dest"; then
+  if [ ! -L "$dest" ] && cmp -s "$src" "$dest"; then
     lock_set "$dest_rel" "$checksum"
+    incoming_clear "$dest_rel"
+    INSTALL_RESULT="same"
     return 0
   fi
 
-  # A local edit is saved before the file is overwritten.
-  if [ -f "$dest" ] && file_edited "$dest_rel"; then
-    backup_file "$dest_rel"
-    saved="$BACKUP_LAST"
-  fi
+  TOOK_FROM=""
+  case "$mode" in
+    proven) ;;
+    take)
+      if [ -f "$dest" ] && [ ! -L "$dest" ]; then
+        backup_file "$dest_rel"
+        TOOK_FROM="$BACKUP_LAST"
+      elif [ -e "$dest" ] || [ -L "$dest" ]; then
+        keep_local "$dest_rel" "$src"
+        INSTALL_RESULT="kept"
+        return 0
+      fi
+      ;;
+    *)
+      if ! may_replace "$dest_rel" "$src"; then
+        INSTALL_RESULT="kept"
+        return 0
+      fi
+      ;;
+  esac
 
   # Copy the bytes, then rename: a hook that another session runs at this
   # moment sees the old file or the new one, never a partial write.
@@ -710,11 +926,9 @@ install_file() {
   mv -f "$dest.tmp.$$" "$dest"
 
   lock_set "$dest_rel" "$checksum"
-  if [ -n "$saved" ]; then
-    info "OVERWRITE $dest_rel (local edit saved to $saved)"
-  else
-    info "WRITE $dest_rel"
-  fi
+  incoming_clear "$dest_rel"
+  report_write "$dest_rel"
+  INSTALL_RESULT="written"
   return 0
 }
 
@@ -753,8 +967,13 @@ install_core_hooks() { # <src_dir> <dest_rel_dir>
   return 0
 }
 
+# Sets INSTALL_DIR_WROTE and INSTALL_DIR_KEPT to the counts of this call.
+INSTALL_DIR_WROTE=0
+INSTALL_DIR_KEPT=0
 install_dir() {
   local src_dir="$1" dest_rel_dir="$2" exclude_name="${3:-}"
+  INSTALL_DIR_WROTE=0
+  INSTALL_DIR_KEPT=0
   [ -d "$src_dir" ] || return 0
 
   # Use process substitution to keep while loop in current shell
@@ -762,6 +981,10 @@ install_dir() {
   while IFS= read -r src_path; do
     local rel="${src_path#"$src_dir"/}"
     install_file "$src_path" "$dest_rel_dir/$rel"
+    case "$INSTALL_RESULT" in
+      written) INSTALL_DIR_WROTE=$((INSTALL_DIR_WROTE + 1)) ;;
+      kept) INSTALL_DIR_KEPT=$((INSTALL_DIR_KEPT + 1)) ;;
+    esac
   done < <(
     if [ -n "$exclude_name" ]; then
       find "$src_dir" -type f ! -name "$exclude_name" | sort

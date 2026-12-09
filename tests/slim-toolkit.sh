@@ -8,6 +8,7 @@ make_slim_toolkit() {
   mkdir -p "$kit/bin" "$kit/core/blocks/plan" "$kit/core/blocks/implement" "$kit/core/skills" "$kit/presets"
   cp "$ROOT/bin/tricycle" "$kit/bin/tricycle"
   cp -R "$ROOT/bin/lib" "$kit/bin/lib"
+  cp "$ROOT/bin/manifest.sums" "$kit/bin/manifest.sums"
   cp "$ROOT/VERSION" "$kit/VERSION"
   cp -R "$ROOT/core/commands" "$ROOT/core/hooks" "$ROOT/core/templates" "$ROOT/core/scripts" "$kit/core/"
   cp -R "$ROOT/core/skills/tdd" "$kit/core/skills/tdd"

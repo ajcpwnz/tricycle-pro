@@ -53,6 +53,13 @@ TRICYCLE_GENERATED_PATHS=(
   ".claude/settings.json"
 )
 
+# The other files that the settings generator writes. The lock holds their
+# checksums too.
+TRICYCLE_SETTINGS_SIDE_PATHS=(
+  ".caveman.json"
+  ".claude/hooks/.session-context.conf"
+)
+
 # -C <dir>: run as if started in <dir>. Only valid before every other argument.
 while [ "${1:-}" = "-C" ]; do
   if [ -z "${2:-}" ] || [ ! -d "$2" ]; then
@@ -73,6 +80,7 @@ DOGFOOD_YES=0
 UPDATE_ALL=0
 UPDATE_WORKTREES=0
 UPDATE_FORCE=0
+UPDATE_TAKE=0
 POSITIONALS=()
 
 while [ $# -gt 0 ]; do
@@ -104,7 +112,8 @@ while [ $# -gt 0 ]; do
       POSITIONALS+=("$1"); shift
       ;;
     # `tricycle update …` parses its own flags (--all, --worktrees, --force,
-    # --dry-run). As the first word it takes every later arg.
+    # --dry-run, --take, --take-all). As the first word it takes every later
+    # arg. The words after --take are the paths to take.
     update)
       if [ "${#POSITIONALS[@]}" -eq 0 ]; then
         POSITIONALS+=("$1"); shift
@@ -113,6 +122,8 @@ while [ $# -gt 0 ]; do
             --all) UPDATE_ALL=1 ;;
             --worktrees) UPDATE_WORKTREES=1 ;;
             --force) UPDATE_FORCE=1 ;;
+            --take) UPDATE_TAKE=1 ;;
+            --take-all) TAKE_ALL=1 ;;
             --dry-run) DRY_RUN=1 ;;
             -h|--help) HELP=1 ;;
             -*) error "Unknown option: $1"; exit 1 ;;
@@ -157,7 +168,9 @@ Usage:
   tricycle init [--preset <name>]     Initialize project with Tricycle Pro
   tricycle add <module>               Add optional module (worktree, qa, ci-watch, mcp, memory)
   tricycle generate <target>          Generate files (claude-md, settings, gitignore, mcp)
-  tricycle update [--dry-run]  Overwrite core files, remove dropped ones, re-assemble commands
+  tricycle update [--dry-run]         Update the files that trc wrote. Keep each local edit.
+  tricycle update --take <path>...    Replace a kept local file with the new version. Save the old file first.
+  tricycle update --take-all          Replace every kept local file of this project
   tricycle update --all [--dry-run] [--worktrees] [--force]  Update each registered project
   tricycle projects [--json]          List each registered project with its toolkit version
   tricycle projects scan [<dir>...]   Register the projects below <dir> (default: the home directory)
@@ -274,6 +287,7 @@ YAML
   fi
 
   registry_add "$CWD" || true
+  manifest_load
 
   # When stealth mode is enabled, write ignore rules BEFORE installing files
   local init_stealth
@@ -283,9 +297,8 @@ YAML
   fi
 
   # Install core files
-  LOCK_VERSION="0.1.0"
-  LOCK_INSTALLED="$(date +%Y-%m-%d)"
-  LOCK_FILES=""
+  # A lock that is already here proves which files trc wrote on this machine.
+  load_lock
   echo ""
   echo "Installing core..."
   install_dir "$TOOLKIT_ROOT/core/commands" ".claude/commands"
@@ -325,11 +338,11 @@ YAML
   cmd_generate_settings
   cmd_generate_gitignore
 
-  lock_set ".claude/settings.json" "$(sha256_file "$CWD/.claude/settings.json")"
   LOCK_TOOLKIT="$VERSION"
   save_lock
 
   echo ""
+  kept_hints
   echo "Tricycle Pro initialized. Next steps:"
   echo "   1. Edit tricycle.config.yml to add your apps"
   echo "   2. Run \`tricycle generate claude-md\` to generate CLAUDE.md"
@@ -356,6 +369,7 @@ cmd_add() {
   fi
 
   load_lock
+  manifest_load
   echo ""
   echo "Installing module: $module"
 
@@ -410,6 +424,7 @@ cmd_add() {
   echo ""
   echo "Module \"$module\" installed."
   echo ""
+  kept_hints
 }
 
 cmd_generate() {
@@ -418,7 +433,14 @@ cmd_generate() {
 
   case "$target" in
     claude-md) cmd_generate_claude_md ;;
-    settings) cmd_generate_settings; lock_record_generated ".claude/settings.json" ;;
+    settings)
+      # The lock records what the generator wrote. A later run then knows
+      # that the content is trc's own.
+      load_lock
+      cmd_generate_settings
+      save_lock
+      kept_hints
+      ;;
     gitignore) cmd_generate_gitignore ;;
     mcp) cmd_generate_mcp ;;
     *)
@@ -498,9 +520,31 @@ hooks_rows_to_json() {
   printf '%s' "$out"
 }
 
+# cmd_generate_settings — build the settings files in a stage directory, then
+# install each one. A local file stays, and the generated one goes to
+# .trc/local/incoming/. Needs LOCK_FILES. The caller saves the lock.
 cmd_generate_settings() {
-  # `tricycle update` sets SETTINGS_OUT_DIR to generate into a stage directory.
-  local out="${SETTINGS_OUT_DIR:-$CWD}"
+  manifest_load
+  local tmp rc rel
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/tricycle-settings-XXXXXX")
+  set +e
+  ( set -e; SETTINGS_OUT_DIR="$tmp"; settings_build ) > /dev/null
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    rm -rf "$tmp"
+    exit 1
+  fi
+  for rel in "${TRICYCLE_SETTINGS_SIDE_PATHS[@]}" ".claude/settings.json"; do
+    if [ -f "$tmp/$rel" ]; then install_file "$tmp/$rel" "$rel"; fi
+  done
+  rm -rf "$tmp"
+}
+
+# settings_build — write settings.json, .session-context.conf and
+# .caveman.json below SETTINGS_OUT_DIR, a stage directory.
+settings_build() {
+  local out="$SETTINGS_OUT_DIR"
   local perms=()
   perms+=("Edit" "Write")
   perms+=("Bash(git:*)" "Bash(cd:*)" "Bash(ls:*)" "Bash(cp:*)" "Bash(mkdir:*)")
@@ -997,44 +1041,120 @@ cmd_generate_mcp() {
 
 is_generated_path() {
   local g
-  for g in "${TRICYCLE_GENERATED_PATHS[@]}"; do
+  for g in "${TRICYCLE_GENERATED_PATHS[@]}" "${TRICYCLE_SETTINGS_SIDE_PATHS[@]}"; do
     [ "$g" = "$1" ] && return 0
   done
   return 1
 }
 
-# lock_record_generated <rel path>... — after `assemble` or `generate settings`,
-# record in the lock what the command wrote. Without a lock, do nothing.
-lock_record_generated() {
-  [ -f "$CWD/.tricycle.lock" ] || return 0
+# cmd_assemble_apply — `tricycle assemble`: assemble into a stage directory,
+# then install each output. A local file stays, and the assembled one goes to
+# .trc/local/incoming/. The lock records what the command wrote.
+cmd_assemble_apply() {
+  if [ $DRY_RUN -eq 1 ]; then
+    cmd_assemble
+    return 0
+  fi
+  manifest_load
   load_lock
-  local rel
-  for rel in "$@"; do
-    if [ -f "$CWD/$rel" ]; then lock_set "$rel" "$(sha256_file "$CWD/$rel")"; fi
+  local stage rc f
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/tricycle-assemble-XXXXXX")
+  mkdir -p "$stage/root" "$stage/local"
+  set +e
+  (
+    set -e
+    ASSEMBLE_OUTPUT_DIR="$stage/root"
+    ASSEMBLE_LOCAL_OUTPUT_DIR="$stage/local"
+    cmd_assemble
+  )
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    rm -rf "$stage"
+    exit "$rc"
+  fi
+  for f in "$stage/root"/*; do
+    if [ -f "$f" ]; then install_file "$f" ".claude/commands/$(basename "$f")"; fi
   done
+  for f in "$stage/local"/*; do
+    if [ -f "$f" ]; then install_file "$f" ".trc/local/commands/$(basename "$f")"; fi
+  done
+  rm -rf "$stage"
   save_lock
+  kept_hints
 }
 
-# plan_file <src path or -> <dest rel path> — print the action for one file.
+# SCAN_EDITS: the lock-tracked paths whose content differs from the lock
+# checksum, one per line. cmd_update sets it from lock_scan.
+SCAN_EDITS=""
+PLAN_ACTION=""
+
+# plan_file <src path or -> <dest rel path> [<compare src>] [generated|quiet]
+# Print the action for one file, and set PLAN_ACTION to it.
+#   generated  a file with the same content gets its lock record with no line;
+#   quiet      also: a write is not counted and `--dry-run` does not list it.
 plan_file() {
-  local src="$1" dest_rel_path="$2" cmp_src="${3:-$1}"
-  if [ ! -f "$CWD/$dest_rel_path" ]; then
-    printf 'ADD\t%s\t%s\n' "$dest_rel_path" "$src"
-  elif ! cmp -s "$cmp_src" "$CWD/$dest_rel_path"; then
-    if file_edited "$dest_rel_path"; then
-      printf 'OVERWRITE\t%s\t%s\n' "$dest_rel_path" "$src"
+  local src="$1" rel="$2" cmp_src="${3:-$1}" kind="${4:-}"
+  PLAN_ACTION=""
+  file_state "$rel" "$cmp_src"
+  case "$FILE_STATE" in
+    absent) PLAN_ACTION="ADD" ;;
+    pristine) PLAN_ACTION="UPDATE" ;;
+    same)
+      if ! lock_has "$rel"; then
+        PLAN_ACTION="ADOPT"
+      else
+        case $'\n'"$SCAN_EDITS"$'\n' in *$'\n'"$rel"$'\n'*) PLAN_ACTION="RELOCK" ;; esac
+      fi
+      ;;
+    local)
+      if take_wanted "$rel" && [ -f "$CWD/$rel" ] && [ ! -L "$CWD/$rel" ]; then
+        PLAN_ACTION="TAKE"
+      else
+        PLAN_ACTION="KEEP"
+      fi
+      ;;
+  esac
+  [ -n "$PLAN_ACTION" ] || return 0
+  case "$kind:$PLAN_ACTION" in
+    generated:ADOPT|quiet:ADOPT) PLAN_ACTION="RELOCK" ;;
+    quiet:ADD) PLAN_ACTION="QADD" ;;
+    quiet:UPDATE) PLAN_ACTION="QUPDATE" ;;
+  esac
+  printf '%s\t%s\t%s\n' "$PLAN_ACTION" "$rel" "$src"
+  return 0
+}
+
+# plan_gone <dest rel path> <reason> — print the action for a file that trc
+# does not want at the path now. A pristine file is removed. A local file
+# stays.
+plan_gone() {
+  # No file at the path: only the lock record is stale. Nothing is removed.
+  if [ ! -e "$CWD/$1" ] && [ ! -L "$CWD/$1" ]; then
+    printf 'FORGET\t%s\t-\n' "$1"
+    return 0
+  fi
+  file_state "$1"
+  if [ "$FILE_STATE" = "local" ]; then
+    if take_wanted "$1" && [ -f "$CWD/$1" ] && [ ! -L "$CWD/$1" ]; then
+      printf 'TAKE_GONE\t%s\t-\t%s\n' "$1" "$2"
     else
-      printf 'UPDATE\t%s\t%s\n' "$dest_rel_path" "$src"
+      printf 'KEEP_GONE\t%s\t-\t%s\n' "$1" "$2"
     fi
-  elif ! lock_has "$dest_rel_path"; then
-    printf 'ADOPT\t%s\t%s\n' "$dest_rel_path" "$src"
+  else
+    printf 'REMOVE\t%s\t-\n' "$1"
   fi
   return 0
 }
 
 # update_plan — classify every managed file. Prints one line per file that
-# `update` would change: "<ACTION>\t<dest rel path>\t<src path>". Actions: ADD,
-# UPDATE, OVERWRITE (a local edit), ADOPT, REMOVE, REMOVE_EDIT (a local edit).
+# needs an action: "<ACTION>\t<dest rel path>\t<src path>[\t<reason>]".
+#   ADD, UPDATE      trc writes the file (absent, or pristine and different);
+#   ADOPT, RELOCK    the content is the same. Only the lock record changes;
+#   REMOVE           a pristine file that trc does not ship now;
+#   FORGET           a lock record for a file that is not on disk;
+#   KEEP, KEEP_GONE  a local file. It stays;
+#   TAKE, TAKE_GONE  a local file that the user takes with --take.
 # The src of a skill file is "-": install_skills writes it. Changes nothing.
 # Needs CONFIG_DATA and LOCK_FILES.
 update_plan() {
@@ -1050,11 +1170,7 @@ update_plan() {
       dest_rel_path="$dest_rel/$entry"
       if [ "$src_rel" = "core/hooks" ] && ! core_hook_wanted "${entry%.sh}"; then
         if lock_has "$dest_rel_path"; then
-          if file_edited "$dest_rel_path"; then
-            printf 'REMOVE_EDIT\t%s\t-\n' "$dest_rel_path"
-          else
-            printf 'REMOVE\t%s\t-\n' "$dest_rel_path"
-          fi
+          plan_gone "$dest_rel_path" "the config disables this hook"
         fi
         continue
       fi
@@ -1065,9 +1181,10 @@ update_plan() {
     done < <(find "$src_dir" -type f | sort)
   done
 
-  # Managed files whose core source no longer exists are removed. A file that
-  # a module installed (`tricycle add`) into the same directory is kept while
-  # the module still ships it. A generated file is never removed.
+  # A lock-tracked file whose core source no longer exists is removed when it
+  # is pristine. A file that a module installed (`tricycle add`) into the same
+  # directory is kept while the module still ships it. A generated file is
+  # never removed.
   local lpath ldest lsrc lrel lsub
   while IFS=$'\t' read -r lpath _; do
     [ -n "$lpath" ] || continue
@@ -1087,15 +1204,13 @@ update_plan() {
     if [ -n "$lsub" ] && compgen -G "$TOOLKIT_ROOT/modules/*/$lsub/$lrel" >/dev/null; then
       continue
     fi
-    if file_edited "$lpath"; then
-      printf 'REMOVE_EDIT\t%s\t-\n' "$lpath"
-    else
-      printf 'REMOVE\t%s\t-\n' "$lpath"
-    fi
+    plan_gone "$lpath" "trc no longer ships this file"
   done <<< "$LOCK_FILES"
 
-  # Vendored skills. A disabled skill is not classified. SOURCE is generated.
+  # Vendored skills. The lock-tracked files of a disabled skill are removed
+  # when they are pristine. SOURCE is generated.
   local skills_src="$TOOLKIT_ROOT/core/skills" disabled=" " dc di=0 skill_path skill_name
+  local wrote kept srel
   [ -d "$skills_src" ] || return 0
   dc=$(cfg_count "skills.disable")
   while [ "$di" -lt "$dc" ]; do
@@ -1106,26 +1221,62 @@ update_plan() {
     [ -d "$skill_path" ] || continue
     skill_path="${skill_path%/}"
     skill_name=$(basename "$skill_path")
-    case "$disabled" in *" $skill_name "*) continue ;; esac
+    case "$disabled" in
+      *" $skill_name "*)
+        while IFS=$'\t' read -r lpath _; do
+          case "$lpath" in
+            ".claude/skills/$skill_name/"*) plan_gone "$lpath" "the config disables this skill" ;;
+          esac
+        done <<< "$LOCK_FILES"
+        continue
+        ;;
+    esac
+    wrote=0; kept=0
     while IFS= read -r src_path; do
       plan_file "-" ".claude/skills/$skill_name/${src_path#"$skill_path"/}" "$src_path"
+      case "$PLAN_ACTION" in
+        ADD|UPDATE|TAKE) wrote=1 ;;
+        KEEP) kept=1 ;;
+      esac
     done < <(find "$skill_path" -type f ! -name SOURCE | sort)
+    # A local SOURCE that needs new content stays too.
+    srel=".claude/skills/$skill_name/SOURCE"
+    if [ -e "$CWD/$srel" ] \
+       && skill_source_stale "$CWD/.claude/skills/$skill_name" "vendored:core/skills/$skill_name" "$wrote" "$kept"; then
+      file_state "$srel"
+      if [ "$FILE_STATE" = "local" ]; then
+        if take_wanted "$srel" && [ -f "$CWD/$srel" ] && [ ! -L "$CWD/$srel" ]; then
+          printf 'TAKE\t%s\t-\n' "$srel"
+        else
+          printf 'KEEP\t%s\t-\n' "$srel"
+        fi
+      fi
+    fi
   done
   return 0
 }
 
+# plan_changes_blocks <plan> — status 0 when the plan writes or removes a
+# block. With no such action the staged commands are the assembly of the
+# current blocks, so proof c of content_pristine adds nothing.
+plan_changes_blocks() {
+  printf '%s\n' "$1" | grep -qE '^(ADD|UPDATE|REMOVE|TAKE|TAKE_GONE)	\.trc/blocks/'
+}
+
 # update_stage <stage dir> <plan> — build every generated output in the stage
 # directory: the commands from the blocks as they are after the update, and
-# settings.json. Writes nothing in the project. A failure here stops `update`
-# before the first write.
+# the settings files. Writes nothing in the project. A failure here stops
+# `update` before the first write.
 update_stage() {
-  local stage="$1" plan="$2" action dest src
+  local stage="$1" plan="$2" action dest src why
   mkdir -p "$stage/blocks" "$stage/root/.claude/commands" "$stage/local-commands"
   if [ -d "$CWD/.trc/blocks" ]; then cp -R "$CWD/.trc/blocks/." "$stage/blocks/"; fi
   if [ -d "$TOOLKIT_ROOT/core/blocks" ]; then cp -R "$TOOLKIT_ROOT/core/blocks/." "$stage/blocks/"; fi
-  while IFS=$'\t' read -r action dest src; do
+  while IFS=$'\t' read -r action dest src why; do
     case "$action:$dest" in
-      REMOVE:.trc/blocks/*|REMOVE_EDIT:.trc/blocks/*) rm -f "$stage/blocks/${dest#.trc/blocks/}" ;;
+      REMOVE:.trc/blocks/*|TAKE_GONE:.trc/blocks/*) rm -f "$stage/blocks/${dest#.trc/blocks/}" ;;
+      # A kept local block stays in the project, so the commands use it.
+      KEEP:.trc/blocks/*) cp "$CWD/$dest" "$stage/blocks/${dest#.trc/blocks/}" ;;
     esac
   done <<< "$plan"
 
@@ -1138,21 +1289,154 @@ update_stage() {
   ) > "$stage/assemble.out"
   (
     SETTINGS_OUT_DIR="$stage/root"
-    cmd_generate_settings
+    settings_build
   ) > /dev/null
 }
 
-# update_write_staged <stage file> <rel path> — replace the project file with
-# the staged one. Write then rename, so a session never reads a partial file.
-update_write_staged() {
-  mkdir -p "$(dirname "$CWD/$2")"
-  cp "$1" "$CWD/$2.tmp.$$"
-  mv -f "$CWD/$2.tmp.$$" "$CWD/$2"
+# plan_generated <stage dir> — classify the generated outputs against the
+# staged ones. Prints plan lines like update_plan. Changes nothing.
+plan_generated() {
+  local stage="$1" rel staged
+  for rel in "${TRICYCLE_GENERATED_PATHS[@]}"; do
+    staged="$stage/root/$rel"
+    if [ -f "$staged" ]; then plan_file "$staged" "$rel" "" generated; fi
+  done
+  # The other outputs of the settings generator, and the local overlay.
+  for rel in "${TRICYCLE_SETTINGS_SIDE_PATHS[@]}"; do
+    staged="$stage/root/$rel"
+    if [ -f "$staged" ]; then plan_file "$staged" "$rel" "" quiet; fi
+  done
+  for staged in "$stage/local-commands"/*; do
+    [ -f "$staged" ] || continue
+    plan_file "$staged" ".trc/local/commands/$(basename "$staged")" "" quiet
+  done
+  return 0
+}
+
+UPD_UPDATED=0
+UPD_ADDED=0
+UPD_ADOPTED=0
+UPD_REMOVED=0
+UPD_KEPT=0
+UPD_TAKEN=0
+
+# update_apply <plan> — do each action of the plan, or with --dry-run print
+# it. The plan made every decision: this function classifies no file.
+update_apply() {
+  local action dest src why ldir
+  while IFS=$'\t' read -r action dest src why; do
+    [ -n "$action" ] || continue
+    case "$action" in
+      ADD|QADD)
+        if [ $DRY_RUN -eq 1 ]; then
+          if [ "$action" = "ADD" ]; then info "ADD $dest"; fi
+        elif [ "$src" != "-" ]; then
+          install_file "$src" "$dest" proven
+        fi
+        if [ "$action" = "ADD" ]; then UPD_ADDED=$((UPD_ADDED + 1)); fi
+        ;;
+      UPDATE|QUPDATE)
+        if [ $DRY_RUN -eq 1 ]; then
+          if [ "$action" = "UPDATE" ]; then info "UPDATE $dest"; fi
+        elif [ "$src" != "-" ]; then
+          install_file "$src" "$dest" proven
+        fi
+        if [ "$action" = "UPDATE" ]; then UPD_UPDATED=$((UPD_UPDATED + 1)); fi
+        ;;
+      KEEP)
+        if [ $DRY_RUN -eq 1 ]; then
+          info "Would: KEEP $dest (local edit)"
+        elif [ "$src" != "-" ]; then
+          keep_local "$dest" "$src"
+        fi
+        UPD_KEPT=$((UPD_KEPT + 1))
+        ;;
+      TAKE)
+        if [ $DRY_RUN -eq 1 ]; then
+          info "Would: TAKE $dest (local edit)"
+        elif [ "$src" != "-" ]; then
+          install_file "$src" "$dest" take
+        fi
+        UPD_UPDATED=$((UPD_UPDATED + 1))
+        UPD_TAKEN=$((UPD_TAKEN + 1))
+        ;;
+      ADOPT)
+        if [ $DRY_RUN -eq 1 ]; then
+          info "ADOPT $dest"
+        elif [ "$src" != "-" ]; then
+          lock_set "$dest" "$(sha256_file "$src")"
+          incoming_clear "$dest"
+        fi
+        UPD_ADOPTED=$((UPD_ADOPTED + 1))
+        ;;
+      RELOCK)
+        if [ $DRY_RUN -eq 0 ] && [ -f "$CWD/$dest" ]; then
+          lock_set "$dest" "$(sha256_file "$CWD/$dest")"
+          incoming_clear "$dest"
+        fi
+        ;;
+      FORGET)
+        if [ $DRY_RUN -eq 0 ]; then
+          lock_remove "$dest"
+          incoming_clear "$dest"
+        fi
+        ;;
+      REMOVE|TAKE_GONE)
+        if [ $DRY_RUN -eq 1 ]; then
+          if [ "$action" = "TAKE_GONE" ]; then info "Would: TAKE $dest (local edit, trc removes the file)"; else info "REMOVE $dest"; fi
+        else
+          if [ "$action" = "TAKE_GONE" ]; then
+            backup_file "$dest"
+            rm -f "$CWD/$dest"
+            info "TOOK $dest (trc removed the file, old file saved to $BACKUP_LAST)"
+          else
+            rm -f "$CWD/$dest"
+            info "REMOVE $dest"
+          fi
+          lock_remove "$dest"
+          incoming_clear "$dest"
+          # Delete the directories that the removal left empty.
+          ldir=$(dirname "$CWD/$dest")
+          while [ "$ldir" != "$CWD" ] && rmdir "$ldir" 2>/dev/null; do ldir=$(dirname "$ldir"); done
+        fi
+        UPD_REMOVED=$((UPD_REMOVED + 1))
+        if [ "$action" = "TAKE_GONE" ]; then UPD_TAKEN=$((UPD_TAKEN + 1)); fi
+        ;;
+      KEEP_GONE)
+        # The lock record stays, so each run prints the same line.
+        if [ $DRY_RUN -eq 1 ]; then
+          info "Would: KEEP $dest (local edit)"
+        else
+          keep_local "$dest" "" "$why"
+        fi
+        UPD_KEPT=$((UPD_KEPT + 1))
+        ;;
+    esac
+  done <<< "$1"
+  return 0
 }
 
 cmd_update() {
+  # The words after `update` are the paths of --take.
+  local p
+  TAKE_PATHS=()
+  if [ "${#POSITIONALS[@]}" -gt 1 ]; then
+    if [ $UPDATE_TAKE -eq 0 ]; then
+      error "Unknown argument: ${POSITIONALS[1]}. To take a kept file, run: tricycle update --take <path>"
+      exit 1
+    fi
+    for p in "${POSITIONALS[@]:1}"; do
+      p="${p#"$CWD"/}"
+      TAKE_PATHS+=("${p#./}")
+    done
+  elif [ $UPDATE_TAKE -eq 1 ]; then
+    error "--take needs a path. Use --take-all for every kept file."
+    exit 1
+  fi
+
   load_config
   load_lock
+  manifest_load
 
   if [ $DRY_RUN -eq 1 ]; then
     echo ""
@@ -1164,19 +1448,22 @@ cmd_update() {
     echo ""
   fi
 
-  local updated=0 added=0 adopted=0 removed=0 would_backup=0
-
-  # A lock from an older version holds legacy checksums. Give each unchanged
-  # file its new checksum, so it never reads as a local edit.
-  local scan plan
-  scan=$(set -e; lock_scan)
-  lock_apply_scan "$scan"
-  plan=$(set -e; update_plan)
-
-  # Fail before write: build the generated outputs in a stage directory. A
-  # missing custom block or a bad config value stops the update here.
+  # The stage directory holds the generated outputs, and the assembly of the
+  # blocks as they are before this update (proof c of content_pristine).
   local stage stage_rc
   stage=$(mktemp -d "${TMPDIR:-/tmp}/tricycle-update-XXXXXX")
+  PRE_ASSEMBLE_DIR="$stage/pre"
+
+  # A lock from an older version holds legacy checksums. Give each unchanged
+  # file its new checksum.
+  local scan plan gplan
+  scan=$(set -e; lock_scan)
+  lock_apply_scan "$scan"
+  SCAN_EDITS=$(printf '%s\n' "$scan" | awk -F'\t' '$1 == "EDIT" { print $2 }')
+  plan=$(set -e; update_plan)
+
+  # Fail before write: build the generated outputs in the stage directory. A
+  # missing custom block or a bad config value stops the update here.
   set +e
   ( set -e; update_stage "$stage" "$plan" ) 2> "$stage/errors"
   stage_rc=$?
@@ -1188,48 +1475,21 @@ cmd_update() {
     exit 1
   fi
   [ -s "$stage/errors" ] && cat "$stage/errors" >&2
+  plan_changes_blocks "$plan" || PRE_ASSEMBLE_DIR=""
+  gplan=$(set -e; plan_generated "$stage")
 
-  local action dest src saved ldir
-  while IFS=$'\t' read -r action dest src; do
-    [ -n "$action" ] || continue
-    case "$action" in
-      ADD)
-        if [ $DRY_RUN -eq 1 ]; then info "ADD $dest"; elif [ "$src" != "-" ]; then install_file "$src" "$dest"; fi
-        added=$((added + 1))
-        ;;
-      UPDATE)
-        # Core copies are outputs. Repo-specific changes belong in custom
-        # blocks and tricycle.config.yml.
-        if [ $DRY_RUN -eq 1 ]; then info "UPDATE $dest"; elif [ "$src" != "-" ]; then install_file "$src" "$dest"; fi
-        updated=$((updated + 1))
-        ;;
-      OVERWRITE)
-        # A local edit: install_file saves a copy before it overwrites.
-        if [ $DRY_RUN -eq 1 ]; then info "Would: OVERWRITE $dest (local edit)"; elif [ "$src" != "-" ]; then install_file "$src" "$dest"; fi
-        updated=$((updated + 1))
-        would_backup=$((would_backup + 1))
-        ;;
-      ADOPT)
-        if [ $DRY_RUN -eq 1 ]; then info "ADOPT $dest"; elif [ "$src" != "-" ]; then lock_set "$dest" "$(sha256_file "$src")"; fi
-        adopted=$((adopted + 1))
-        ;;
-      REMOVE|REMOVE_EDIT)
-        if [ $DRY_RUN -eq 1 ]; then
-          if [ "$action" = "REMOVE_EDIT" ]; then info "REMOVE $dest (local edit)"; else info "REMOVE $dest"; fi
-        else
-          saved=""
-          if [ "$action" = "REMOVE_EDIT" ]; then backup_file "$dest"; saved="$BACKUP_LAST"; fi
-          rm -f "$CWD/$dest"; lock_remove "$dest"
-          info "REMOVE $dest${saved:+ (local edit saved to $saved)}"
-          # Delete the directories that the removal left empty.
-          ldir=$(dirname "$CWD/$dest")
-          while [ "$ldir" != "$CWD" ] && rmdir "$ldir" 2>/dev/null; do ldir=$(dirname "$ldir"); done
-        fi
-        removed=$((removed + 1))
-        [ "$action" = "REMOVE_EDIT" ] && would_backup=$((would_backup + 1))
-        ;;
-    esac
-  done <<< "$plan"
+  # --take names only kept local files. Check each path before the first write.
+  for p in ${TAKE_PATHS[@]+"${TAKE_PATHS[@]}"}; do
+    if ! printf '%s\n%s\n' "$plan" "$gplan" | awk -F'\t' -v p="$p" '
+        ($1 == "TAKE" || $1 == "TAKE_GONE") && $2 == p { found = 1 }
+        END { exit found ? 0 : 1 }'; then
+      rm -rf "$stage"
+      error "$p is not a kept local file. Nothing changed."
+      exit 1
+    fi
+  done
+
+  update_apply "$plan"
 
   # Update vendored skills (with disable filtering)
   if [ $DRY_RUN -eq 0 ]; then
@@ -1249,9 +1509,6 @@ cmd_update() {
       local src
       src=$(cfg_get "skills.install.$ei.source")
       if [ -n "$src" ]; then
-        local skill_name
-        skill_name=$(basename "${src#*:}" | tr '/' '\n' | tail -1)
-        local dest_skill="$CWD/.claude/skills/$skill_name"
         fetch_external_skill "$src" ".claude/skills" || info "ERROR $src — fetch failed (continuing)"
       fi
       ei=$((ei + 1))
@@ -1259,51 +1516,13 @@ cmd_update() {
   fi
 
   # .claude/commands/trc.*.md are assembly output, and settings.json registers
-  # the hooks. Both come from the stage directory. A hand edit to one of them
-  # is saved before the new content replaces it.
+  # the hooks. All come from the stage directory. A hand-edited one stays, and
+  # the new content goes to .trc/local/incoming/.
   if [ $DRY_RUN -eq 0 ]; then
     echo ""
     cat "$stage/assemble.out"
   fi
-  local rel staged
-  for rel in "${TRICYCLE_GENERATED_PATHS[@]}"; do
-    staged="$stage/root/$rel"
-    [ -f "$staged" ] || continue
-    if [ ! -f "$CWD/$rel" ]; then
-      if [ $DRY_RUN -eq 1 ]; then info "ADD $rel"; else update_write_staged "$staged" "$rel"; info "WRITE $rel"; fi
-      added=$((added + 1))
-    elif ! cmp -s "$staged" "$CWD/$rel"; then
-      if file_edited "$rel"; then
-        if [ $DRY_RUN -eq 1 ]; then
-          info "Would: OVERWRITE $rel (local edit)"
-        else
-          backup_file "$rel"
-          update_write_staged "$staged" "$rel"
-          info "OVERWRITE $rel (local edit saved to $BACKUP_LAST)"
-        fi
-        would_backup=$((would_backup + 1))
-      else
-        if [ $DRY_RUN -eq 1 ]; then info "UPDATE $rel"; else update_write_staged "$staged" "$rel"; info "WRITE $rel"; fi
-      fi
-      updated=$((updated + 1))
-    fi
-    [ $DRY_RUN -eq 1 ] || lock_set "$rel" "$(sha256_file "$CWD/$rel")"
-  done
-
-  if [ $DRY_RUN -eq 0 ]; then
-    # The other outputs of the settings generator, and the local overlay.
-    for rel in ".caveman.json" ".claude/hooks/.session-context.conf"; do
-      if [ -f "$stage/root/$rel" ] && ! cmp -s "$stage/root/$rel" "$CWD/$rel"; then
-        update_write_staged "$stage/root/$rel" "$rel"
-        info "WRITE $rel"
-      fi
-    done
-    for staged in "$stage/local-commands"/*; do
-      [ -f "$staged" ] || continue
-      rel=".trc/local/commands/$(basename "$staged")"
-      cmp -s "$staged" "$CWD/$rel" || update_write_staged "$staged" "$rel"
-    done
-  fi
+  update_apply "$gplan"
   rm -rf "$stage"
 
   # The lock is the last write.
@@ -1312,13 +1531,15 @@ cmd_update() {
     save_lock
   fi
 
-  local prefix="" backed_up=$BACKUP_COUNT
-  [ $DRY_RUN -eq 1 ] && { prefix="Would: "; backed_up=$would_backup; }
-  local summary="${updated} updated, ${added} added, ${adopted} adopted, ${removed} removed"
-  [ "$backed_up" -gt 0 ] && summary="$summary, ${backed_up} backed up"
+  local prefix="" kept=$KEPT_COUNT taken=$BACKUP_COUNT
+  [ $DRY_RUN -eq 1 ] && { prefix="Would: "; kept=$UPD_KEPT; taken=$UPD_TAKEN; }
+  local summary="${UPD_UPDATED} updated, ${UPD_ADDED} added, ${UPD_ADOPTED} adopted, ${UPD_REMOVED} removed"
+  [ "$kept" -gt 0 ] && summary="$summary, ${kept} kept"
+  [ "$taken" -gt 0 ] && summary="$summary, ${taken} backed up"
   echo ""
   echo "${prefix}${summary}"
   echo ""
+  if [ $DRY_RUN -eq 0 ]; then kept_hints; fi
 }
 
 cmd_skills() {
@@ -1726,6 +1947,7 @@ cmd_dogfood() {
   local lpath lrel lsrc lsub
   while IFS=$'\t' read -r lpath _; do
     [ -n "$lpath" ] || continue
+    if is_generated_path "$lpath"; then continue; fi
     lsrc=""
     for mapping in "${TRICYCLE_MANAGED_PATHS[@]}"; do
       dest_rel="${mapping#*:}"
@@ -2138,12 +2360,18 @@ fi
 case "$COMMAND" in
   init)        cmd_init ;;
   add)         cmd_add ;;
-  assemble)    cmd_assemble; [ $DRY_RUN -eq 1 ] || lock_record_generated ".claude/commands/trc.plan.md" ".claude/commands/trc.implement.md" ;;
+  assemble)    cmd_assemble_apply ;;
   generate)    cmd_generate ;;
   skills)      cmd_skills ;;
   status)      cmd_status ;;
   goal)        cmd_goal ;;
-  update)      if [ $UPDATE_ALL -eq 1 ]; then cmd_update_all; else cmd_update; fi ;;
+  update)
+    if [ $UPDATE_ALL -eq 1 ] && { [ $UPDATE_TAKE -eq 1 ] || [ $TAKE_ALL -eq 1 ]; }; then
+      error "--take and --take-all do not work with --all. Take files in one project at a time."
+      exit 1
+    fi
+    if [ $UPDATE_ALL -eq 1 ]; then cmd_update_all; else cmd_update; fi
+    ;;
   projects)    cmd_projects ;;
   update-self) cmd_update_self ;;
   dogfood)     cmd_dogfood ;;

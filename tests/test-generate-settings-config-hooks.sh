@@ -2,7 +2,8 @@
 # `tricycle generate settings` builds .claude/settings.json only from config:
 # repo hooks from claude.hooks, repo permissions from claude.permissions.allow,
 # and claude.disable_core_hooks drops named trc core hooks. A hand edit to the
-# output is discarded, and two runs produce the same bytes.
+# output stays, the generated file goes to .trc/local/incoming/, and two runs
+# produce the same bytes.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -68,6 +69,9 @@ assert "Bash(make:*)" in d["permissions"]["allow"], d["permissions"]["allow"]
 PY
 
 printf '{"hand": "edit"}\n' > "$SETTINGS"
-"$CLI" generate settings >/dev/null
-cmp -s "$TMP/first.json" "$SETTINGS" || { echo "FAIL: a hand edit survived regeneration, or output is not deterministic"; exit 1; }
+OUT=$("$CLI" generate settings)
+[ "$(cat "$SETTINGS")" = '{"hand": "edit"}' ] || { echo "FAIL: generate settings replaced a hand edit"; exit 1; }
+printf '%s\n' "$OUT" | grep -qF "KEPT .claude/settings.json (local edit, new version in .trc/local/incoming/.claude/settings.json)" \
+  || { echo "FAIL: no KEPT line for the hand-edited settings.json"; exit 1; }
+cmp -s "$TMP/first.json" "$TMP/.trc/local/incoming/.claude/settings.json" || { echo "FAIL: the incoming file is not the generated one, or output is not deterministic"; exit 1; }
 echo "PASS"
