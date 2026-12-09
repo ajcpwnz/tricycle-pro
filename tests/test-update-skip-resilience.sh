@@ -12,8 +12,8 @@
 #    was permanently "locally modified" and re-tripped bug 1 on every run.
 #
 # This test asserts: two consecutive updates converge with no SOURCE churn, and
-# an update with a locally modified last-sorting skill file overwrites it, exits
-# 0 and saves the lock.
+# an update with a locally modified last-sorting skill file keeps it, exits 0
+# and saves the lock.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -76,13 +76,15 @@ if echo "$OUT2" | grep -q 'SKIP .*SOURCE'; then
 fi
 
 # ── Run 3: a locally modified skill file that sorts LAST in its directory is
-# overwritten, and the update still reaches every later file and the lock save.
+# kept, and the update still reaches every later file and the lock save.
 printf 'user fork\n' > "$CONSUMER/.claude/skills/zz-skill/zz-userfile.md"
 printf 'late arrival\n' > "$TOOLKIT/core/commands/zz-late.md"
 OUT3=$("$TOOLKIT/bin/tricycle" update 2>&1) \
   || { echo "FAIL: update with a modified last-sorting skill file exited non-zero"; echo "$OUT3"; exit 1; }
-grep -q '^upstream$' "$CONSUMER/.claude/skills/zz-skill/zz-userfile.md" \
-  || { echo "FAIL: skill hand edit survived update"; exit 1; }
+grep -q '^user fork$' "$CONSUMER/.claude/skills/zz-skill/zz-userfile.md" \
+  || { echo "FAIL: update replaced the skill hand edit"; exit 1; }
+grep -q '^upstream$' "$CONSUMER/.trc/local/incoming/.claude/skills/zz-skill/zz-userfile.md" \
+  || { echo "FAIL: the core version of the skill file is not in .trc/local/incoming/"; exit 1; }
 [ -f "$CONSUMER/.claude/commands/zz-late.md" ] \
   || { echo "FAIL: files after the skill were never installed (update aborted early)"; exit 1; }
 grep -q '"\.claude/commands/zz-late\.md"' "$CONSUMER/.tricycle.lock" \

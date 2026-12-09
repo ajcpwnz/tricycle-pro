@@ -55,16 +55,43 @@ grep -q "^  \"toolkit\": \"$VERSION\",$" "$A/.tricycle.lock" || fail "the lock h
 
 # behind counts a deleted core-managed file. local edits counts an edited one.
 rm "$A/.trc/templates/spec-template.md"
-[ "$(field "$A" behind)" -gt 0 ] || fail "behind is 0 after a managed file was deleted"
+[ "$(field "$A" behind)" = "1" ] || fail "behind is not 1 after a managed file was deleted: $(field "$A" behind)"
 echo "local edit" >> "$A/.claude/hooks/rename-on-kickoff.sh"
 [ "$(field "$A" local_edits)" = "1" ] || fail "local edits does not count the edited file: $(field "$A" local_edits)"
+[ "$(field "$A" behind)" = "1" ] || fail "behind counts a file that update keeps: $(field "$A" behind)"
 (cd "$A" && "$CLI" update >/dev/null 2>&1)
 [ "$(field "$A" behind)" = "0" ] || fail "behind is not 0 after the repair"
+# update keeps the edited file, so it is still 1 local edit.
+[ "$(field "$A" local_edits)" = "1" ] || fail "local edits is not 1 after update kept the file"
 
 # The table shows the toolkit version of the binary and one row per project.
 OUT=$("$CLI" projects)
 printf '%s\n' "$OUT" | grep -q "^Toolkit version: $VERSION$" || fail "no header line with the toolkit version"
-printf '%s\n' "$OUT" | grep -q "^$A  *repo  *$VERSION  *0  *0$" || { printf '%s\n' "$OUT"; fail "no table row for the project"; }
+printf '%s\n' "$OUT" | grep -q "^$A  *repo  *$VERSION  *0  *1$" || { printf '%s\n' "$OUT"; fail "no table row for the project"; }
+# --take replaces the kept file. The project then has no local edit.
+(cd "$A" && "$CLI" update --take .claude/hooks/rename-on-kickoff.sh >/dev/null 2>&1) || fail "--take failed"
+[ "$(field "$A" local_edits)" = "0" ] || fail "local edits is not 0 after --take"
+
+# A file at an old released version, with a lock that lists a different
+# checksum (the file came through git): 0 local edits, 1 behind.
+OLD_TPL="$TMP/old-tpl"
+old_version() {
+  local r
+  git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || return 1
+  for r in $(git -C "$ROOT" log --format=%H -- "$1"); do
+    if git -C "$ROOT" show "$r:$1" > "$2" 2>/dev/null && [ -s "$2" ] && ! cmp -s "$2" "$ROOT/$1"; then return 0; fi
+  done
+  return 1
+}
+if old_version core/templates/spec-template.md "$OLD_TPL"; then
+  cp "$OLD_TPL" "$A/.trc/templates/spec-template.md"
+  [ "$(field "$A" local_edits)" = "0" ] || fail "an old released version counts as a local edit: $(field "$A" local_edits)"
+  [ "$(field "$A" behind)" = "1" ] || fail "an old released version is not 1 behind: $(field "$A" behind)"
+  (cd "$A" && "$CLI" update >/dev/null 2>&1)
+  cmp -s "$ROOT/core/templates/spec-template.md" "$A/.trc/templates/spec-template.md" || fail "update did not replace the old released version"
+else
+  echo "SKIP: the old-released-version case needs the git history of the toolkit"
+fi
 
 # $HOME shows as ~.
 OUT=$(HOME="$TMP" "$CLI" projects)
@@ -95,6 +122,17 @@ for r in rows:
     assert set(r) == {"path", "kind", "version", "behind", "local_edits"}, r
     assert isinstance(r["behind"], int) and isinstance(r["local_edits"], int), r
 ' || fail "--json output is wrong"
+
+# The toolkit repo (core/commands and bin/tricycle) shows - for both counts,
+# and null in JSON.
+K="$TMP/kit-repo"
+mkdir -p "$K/core/commands" "$K/bin" && : > "$K/bin/tricycle"
+cp "$A/tricycle.config.yml" "$K/"
+"$CLI" projects scan "$K" >/dev/null
+[ "$(field "$K" behind)" = "null" ] && [ "$(field "$K" local_edits)" = "null" ] || fail "the toolkit repo does not show null counts in JSON"
+OUT=$("$CLI" projects)
+printf '%s\n' "$OUT" | grep -q "^$K  *no-git  *unknown  *-  *-$" || { printf '%s\n' "$OUT"; fail "the toolkit repo does not show - for both counts"; }
+"$CLI" projects forget "$K" >/dev/null
 
 # scan finds an unregistered project and prunes node_modules.
 S="$TMP/scan"

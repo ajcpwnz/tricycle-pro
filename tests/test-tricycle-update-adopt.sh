@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# `tricycle update` treats every core copy as an output:
+# `tricycle update` and the files that a project already holds:
 #   - a file missing locally is added;
 #   - a file present but untracked and identical to core is adopted;
-#   - a file that differs from core, tracked or not, is overwritten;
+#   - a file that differs from core, with content that trc did not write, stays
+#     (tracked or not). The core version goes to .trc/local/incoming/;
 #   - a tracked file whose core source is gone is removed.
+# The fake toolkit has no bin/manifest.sums, so only the lock proves content.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -85,20 +87,35 @@ grep -q '"\.claude/commands/trc\.chain\.md"' "$CONSUMER/.tricycle.lock" \
 grep -q '"\.trc/scripts/bash/chain-run\.sh"' "$CONSUMER/.tricycle.lock" \
   || { echo "FAIL: chain-run.sh not recorded in lock"; cat "$CONSUMER/.tricycle.lock"; exit 1; }
 
-# Case D: unmanaged file that DIFFERS from core → overwritten and tracked.
+# Case D: unmanaged file that DIFFERS from core → kept, core version in incoming.
 printf 'user hand-edit\n' > "$CONSUMER/.claude/commands/trc.userfork.md"
 printf 'upstream version\n' > "$TOOLKIT/core/commands/trc.userfork.md"
-"$TOOLKIT/bin/tricycle" update >/dev/null 2>&1
-grep -q '^upstream version$' "$CONSUMER/.claude/commands/trc.userfork.md" \
-  || { echo "FAIL: unmanaged hand edit survived update"; exit 1; }
-grep -q '"\.claude/commands/trc\.userfork\.md"' "$CONSUMER/.tricycle.lock" \
-  || { echo "FAIL: overwritten file not tracked in lock"; cat "$CONSUMER/.tricycle.lock"; exit 1; }
+OUT=$("$TOOLKIT/bin/tricycle" update 2>&1)
+grep -q '^user hand-edit$' "$CONSUMER/.claude/commands/trc.userfork.md" \
+  || { echo "FAIL: update replaced an unmanaged hand edit"; exit 1; }
+grep -q '^upstream version$' "$CONSUMER/.trc/local/incoming/.claude/commands/trc.userfork.md" \
+  || { echo "FAIL: the core version is not in .trc/local/incoming/"; exit 1; }
+echo "$OUT" | grep -q 'KEPT .claude/commands/trc.userfork.md (local edit' \
+  || { echo "FAIL: no KEPT line for the unmanaged hand edit"; echo "$OUT"; exit 1; }
+! grep -q '"\.claude/commands/trc\.userfork\.md"' "$CONSUMER/.tricycle.lock" \
+  || { echo "FAIL: a kept file got a lock record"; cat "$CONSUMER/.tricycle.lock"; exit 1; }
 
-# Case E: tracked file edited locally → overwritten.
+# Case E: tracked file edited locally → kept.
 printf 'local tweak\n' > "$CONSUMER/.claude/commands/trc.existing.md"
-"$TOOLKIT/bin/tricycle" update >/dev/null 2>&1
+OUT=$("$TOOLKIT/bin/tricycle" update 2>&1)
+grep -q '^local tweak$' "$CONSUMER/.claude/commands/trc.existing.md" \
+  || { echo "FAIL: update replaced a tracked hand edit"; exit 1; }
+echo "$OUT" | grep -q 'KEPT .claude/commands/trc.existing.md (local edit' \
+  || { echo "FAIL: no KEPT line for the tracked hand edit"; echo "$OUT"; exit 1; }
+
+# Case E2: --take replaces both files and saves the old bytes.
+"$TOOLKIT/bin/tricycle" update --take-all >/dev/null 2>&1 || { echo "FAIL: --take-all exited non-zero"; exit 1; }
+grep -q '^upstream version$' "$CONSUMER/.claude/commands/trc.userfork.md" \
+  || { echo "FAIL: --take-all did not write the core version"; exit 1; }
 grep -q '^already present and clean$' "$CONSUMER/.claude/commands/trc.existing.md" \
-  || { echo "FAIL: tracked hand edit survived update"; exit 1; }
+  || { echo "FAIL: --take-all did not write the core version of the tracked file"; exit 1; }
+[ "$(find "$CONSUMER/.trc/local/backup" -type f | wc -l | tr -d ' ')" = "2" ] \
+  || { echo "FAIL: --take-all did not save the two old files"; exit 1; }
 
 # Case F: core drops a file → the consumer copy and its lock entry go.
 rm "$TOOLKIT/core/scripts/bash/chain-run.sh"

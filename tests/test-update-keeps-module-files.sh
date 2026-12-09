@@ -17,19 +17,20 @@ printf 'project:\n  name: fixture\n  type: single-app\n  base_branch: main\nwork
 [ -f .claude/commands/wait-ci.md ] || fail "add ci-watch did not install wait-ci.md"
 
 # A hook and a block that core no longer ships, as an old version left them.
+# The lock holds the checksum of each file and of settings.json: trc wrote them.
 mkdir -p .trc/blocks/retired-step
 echo old > .trc/blocks/retired-step/old.md
 echo '#!/bin/sh' > .claude/hooks/retired-hook.sh
 python3 - <<'PY'
-import json
-lock = json.load(open(".tricycle.lock"))
-for p in (".trc/blocks/retired-step/old.md", ".claude/hooks/retired-hook.sh"):
-    lock["files"][p] = {"checksum": "0"}
-json.dump(lock, open(".tricycle.lock", "w"), indent=2)
+import hashlib, json
 s = json.load(open(".claude/settings.json"))
 s.setdefault("hooks", {}).setdefault("PreToolUse", []).append(
     {"matcher": "Bash", "hooks": [{"type": "command", "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/retired-hook.sh"}]})
 json.dump(s, open(".claude/settings.json", "w"), indent=2)
+lock = json.load(open(".tricycle.lock"))
+for p in (".trc/blocks/retired-step/old.md", ".claude/hooks/retired-hook.sh", ".claude/settings.json"):
+    lock["files"][p] = {"checksum": hashlib.sha256(open(p, "rb").read()).hexdigest()[:16]}
+json.dump(lock, open(".tricycle.lock", "w"), indent=2)
 PY
 
 "$CLI" update >/dev/null 2>&1 || fail "second update exited non-zero"

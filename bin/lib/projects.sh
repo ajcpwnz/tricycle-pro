@@ -98,30 +98,77 @@ project_version() { # <dir>
        /^[[:space:]]*"toolkit"[[:space:]]*:/ { gsub(/.*: *"/, ""); gsub(/".*/, ""); print; exit }' "$1/.tricycle.lock"
 }
 
+# The toolkit's own repo. `tricycle dogfood` mirrors core/ there, so the
+# counts of `update` say nothing.
+project_is_toolkit() { # <dir>
+  [ -d "$1/core/commands" ] && [ -f "$1/bin/tricycle" ]
+}
+
 # project_counts <dir> — prints "<behind>\t<local edits>". Runs in a subshell.
+# The classifier of `update` gives both counts.
+#   behind       the core copies and settings.json that an update writes or
+#                removes. The assembled commands are not counted: only an
+#                assembly tells if they change, and an assembly is slow.
+#   local edits  every file that an update keeps.
+# The commands are assembled only when the lock and the manifest prove nothing.
 # A broken project gives a non-zero status and no output.
 project_counts() {
   (
     set -e
     TRICYCLE_NO_REGISTRY=1
+    DRY_RUN=0
+    TAKE_ALL=0
+    TAKE_PATHS=()
     cd "$1"
     CWD="$1"
     load_config
     load_lock
-    local scan plan behind edits
-    scan=$(set -e; lock_scan)
-    lock_apply_scan "$scan"
+    manifest_load
+    local stage plan gplan="" behind edits rel f unproven="" staged
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/tricycle-counts-XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
     plan=$(set -e; update_plan)
-    # A lock with no toolkit field is from an older version. Its checksums for
-    # the generated files are not of the generated content, so they say nothing.
-    if [ -z "$LOCK_TOOLKIT" ]; then
-      local g
-      for g in "${TRICYCLE_GENERATED_PATHS[@]}"; do
-        scan=$(printf '%s\n' "$scan" | grep -vxF "EDIT	$g" || true)
+
+    # The settings files: the generator is fast.
+    mkdir -p "$stage/root"
+    if ( set -e; SETTINGS_OUT_DIR="$stage/root"; settings_build ) >/dev/null 2>&1; then
+      for rel in ".claude/settings.json" "${TRICYCLE_SETTINGS_SIDE_PATHS[@]}"; do
+        if [ -f "$stage/root/$rel" ]; then
+          gplan="$gplan$(plan_file "$stage/root/$rel" "$rel" "" quiet)"$'\n'
+        fi
       done
     fi
-    edits=$(printf '%s\n' "$scan" | grep -c '^EDIT' || true)
-    behind=$(printf '%s\n' "$plan" | grep -cE '^(ADD|UPDATE|OVERWRITE|REMOVE|REMOVE_EDIT)	' || true)
+    gplan=$(printf '%s' "$gplan" | sed 's/^QADD	\.claude\/settings\.json	/ADD	.claude\/settings.json	/; s/^QUPDATE	\.claude\/settings\.json	/UPDATE	.claude\/settings.json	/')
+
+    # The assembled commands and the local overlay. Proof c assembles the
+    # current blocks, and only when the lock and the manifest prove nothing.
+    PRE_ASSEMBLE_DIR="$stage/pre"
+    for rel in .claude/commands/trc.plan.md .claude/commands/trc.implement.md \
+               .trc/local/commands/trc.plan.md .trc/local/commands/trc.implement.md; do
+      if [ ! -e "$CWD/$rel" ] && [ ! -L "$CWD/$rel" ]; then continue; fi
+      file_state "$rel"
+      if [ "$FILE_STATE" = "local" ]; then unproven="$unproven$rel"$'\n'; fi
+    done
+    edits=$(printf '%s\n%s\n' "$plan" "$gplan" | grep -cE '^(KEEP|KEEP_GONE)	' || true)
+    if [ -n "$unproven" ]; then
+      if plan_changes_blocks "$plan"; then
+        # The update changes blocks: the file can still be the new assembly.
+        if ( set -e; update_stage "$stage" "$plan" ) >/dev/null 2>&1; then
+          while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
+            case "$rel" in
+              .claude/commands/*) staged="$stage/root/$rel" ;;
+              *) staged="$stage/local-commands/${rel##*/}" ;;
+            esac
+            if [ -L "$CWD/$rel" ] || ! cmp -s "$staged" "$CWD/$rel"; then edits=$((edits + 1)); fi
+          done <<< "$unproven"
+        fi
+      elif [ -e "$stage/pre/.ok" ]; then
+        # No block changes: the assembly of the current blocks is the new one.
+        edits=$((edits + $(printf '%s' "$unproven" | grep -c . || true)))
+      fi
+    fi
+    behind=$(printf '%s\n%s\n' "$plan" "$gplan" | grep -cE '^(ADD|UPDATE|REMOVE)	' || true)
     printf '%s\t%s\n' "$behind" "$edits"
   ) 2>/dev/null
 }
@@ -165,18 +212,33 @@ projects_list() {
   fi
 
   local shown=() kinds=() versions=() behinds=() edits=()
-  local counts rc w=7 d
+  local counts w=7 d tmpd idx=0 running=0
+  # The counts of each project come from a child process. Eight run at a time.
+  tmpd=$(mktemp -d "${TMPDIR:-/tmp}/tricycle-projects-XXXXXX")
+  for dir in "${dirs[@]}"; do
+    if ! project_is_toolkit "$dir"; then
+      ( project_counts "$dir" > "$tmpd/$idx.tmp" && mv "$tmpd/$idx.tmp" "$tmpd/$idx" ) 2>/dev/null &
+      running=$((running + 1))
+      if [ "$running" -ge 8 ]; then wait; running=0; fi
+    fi
+    idx=$((idx + 1))
+  done
+  wait
+
+  idx=0
   for dir in "${dirs[@]}"; do
     d=$(project_display "$dir")
     [ "${#d}" -gt "$w" ] && w=${#d}
     shown+=("$d")
     kinds+=("$(project_kind "$dir")")
     versions+=("$(project_version "$dir")")
-    set +e
-    counts=$(project_counts "$dir")
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] && [ -n "$counts" ]; then
+    counts=""
+    if [ -s "$tmpd/$idx" ]; then counts=$(cat "$tmpd/$idx"); fi
+    idx=$((idx + 1))
+    if project_is_toolkit "$dir"; then
+      behinds+=("-")
+      edits+=("-")
+    elif [ -n "$counts" ]; then
       behinds+=("${counts%%	*}")
       edits+=("${counts#*	}")
     else
@@ -184,6 +246,7 @@ projects_list() {
       edits+=("?")
     fi
   done
+  rm -rf "$tmpd"
 
   local i=0 n=${#dirs[@]}
   if [ "$STATUS_JSON" -eq 1 ]; then
@@ -191,8 +254,8 @@ projects_list() {
     echo "["
     while [ "$i" -lt "$n" ]; do
       v="null"; [ -n "${versions[$i]}" ] && v="\"$(json_escape_str "${versions[$i]}")\""
-      b="${behinds[$i]}"; [ "$b" = "?" ] && b="null"
-      e="${edits[$i]}"; [ "$e" = "?" ] && e="null"
+      b="${behinds[$i]}"; case "$b" in "?"|"-") b="null" ;; esac
+      e="${edits[$i]}"; case "$e" in "?"|"-") e="null" ;; esac
       printf '  {"path": "%s", "kind": "%s", "version": %s, "behind": %s, "local_edits": %s}' \
         "$(json_escape_str "${dirs[$i]}")" "${kinds[$i]}" "$v" "$b" "$e"
       i=$((i + 1))
@@ -310,15 +373,15 @@ cmd_update_all() {
   local child_args=(update)
   [ "$DRY_RUN" -eq 1 ] && child_args+=(--dry-run)
 
-  local shown=() olds=() news=() results=() backups=()
-  local d old new result nb out rc reason line failed=0 w=7
+  local shown=() olds=() news=() results=() kepts=()
+  local d old new result nk out rc reason line failed=0 w=7
   for dir in "${dirs[@]}"; do
     d=$(project_display "$dir")
     [ "${#d}" -gt "$w" ] && w=${#d}
     old=$(project_version "$dir"); old="${old:-unknown}"
-    new="$old"; nb=0; reason=""
+    new="$old"; nk=0; reason=""
 
-    if [ -d "$dir/core/commands" ] && [ -f "$dir/bin/tricycle" ]; then
+    if project_is_toolkit "$dir"; then
       reason="toolkit repo, use dogfood"
     elif [ "$UPDATE_WORKTREES" -eq 0 ] && [ "$(project_kind "$dir")" = "worktree" ]; then
       reason="worktree"
@@ -343,16 +406,17 @@ cmd_update_all() {
         failed=$((failed + 1))
       else
         line=$(printf '%s\n' "$out" | grep -E '[0-9]+ updated, [0-9]+ added, [0-9]+ adopted, [0-9]+ removed' | tail -n 1 || true)
-        nb=$(printf '%s\n' "$line" | sed -n 's/.*, \([0-9][0-9]*\) backed up.*/\1/p')
-        nb="${nb:-0}"
+        nk=$(printf '%s\n' "$line" | sed -n 's/.*, \([0-9][0-9]*\) kept.*/\1/p')
+        nk="${nk:-0}"
+        new=$(project_version "$dir"); new="${new:-unknown}"
         case "$line" in
           *"0 updated, 0 added, 0 adopted, 0 removed"*) result="current" ;;
-          *) if [ "$DRY_RUN" -eq 1 ]; then result="would update"; else result="updated"; fi ;;
+          # A dry run writes no lock: show the version that the update gives.
+          *) if [ "$DRY_RUN" -eq 1 ]; then result="would update"; new="${VERSION:-unknown}"; else result="updated"; fi ;;
         esac
-        new=$(project_version "$dir"); new="${new:-unknown}"
       fi
     fi
-    shown+=("$d"); olds+=("$old"); news+=("$new"); results+=("$result"); backups+=("$nb")
+    shown+=("$d"); olds+=("$old"); news+=("$new"); results+=("$result"); kepts+=("$nk")
   done
 
   local i=0 n=${#dirs[@]} rw=6
@@ -361,10 +425,10 @@ cmd_update_all() {
     i=$((i + 1))
   done
   echo ""
-  printf "%-${w}s  %-9s  %-9s  %-${rw}s  %s\n" "PROJECT" "OLD" "NEW" "RESULT" "BACKUPS"
+  printf "%-${w}s  %-9s  %-9s  %-${rw}s  %s\n" "PROJECT" "OLD" "NEW" "RESULT" "KEPT"
   i=0
   while [ "$i" -lt "$n" ]; do
-    printf "%-${w}s  %-9s  %-9s  %-${rw}s  %s\n" "${shown[$i]}" "${olds[$i]}" "${news[$i]}" "${results[$i]}" "${backups[$i]}"
+    printf "%-${w}s  %-9s  %-9s  %-${rw}s  %s\n" "${shown[$i]}" "${olds[$i]}" "${news[$i]}" "${results[$i]}" "${kepts[$i]}"
     i=$((i + 1))
   done
   echo ""

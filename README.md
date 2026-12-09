@@ -387,7 +387,9 @@ tricycle goal add <id> "<outcome>" --verify "<cmd>" | --manual "<text>"   # Appe
 tricycle goal skip <id> <item> --ground gone|covered-by:<item> --proof "<cmd>"   # Skip a moot item
 tricycle goal approve|reject <id> <item>...   # Record the user's decision on a skip or a manual proof
 tricycle goal clear                 # Remove the active-goal mark
-tricycle update [--dry-run]         # Overwrite core files, remove dropped ones, re-assemble
+tricycle update [--dry-run]         # Update the files that trc wrote, keep each local edit
+tricycle update --take <path>...    # Replace a kept local file with the new version, save the old file first
+tricycle update --take-all          # Replace every kept local file of this project
 tricycle update --all [--dry-run] [--worktrees] [--force]   # Update each registered project
 tricycle projects [--json]          # List each registered project with its toolkit version
 tricycle projects scan [<dir>...]   # Register the projects below <dir> (default: the home directory)
@@ -445,26 +447,51 @@ One `tricycle` binary serves every project on the machine. The registry file `~/
 - Each command that reads `tricycle.config.yml` registers its project. `tricycle projects scan` registers the projects below the home directory.
 - A project below a temp directory is registered only by `tricycle projects scan <dir>`.
 - `tricycle projects` shows the kind, the toolkit version, the files behind and the local edits of each project.
+- `BEHIND` counts the core copies and `settings.json` that an update writes or removes. It does not count the assembled commands.
+- `LOCAL EDITS` counts the files that an update keeps.
 - `tricycle update --all` updates each registered project in turn. It never commits, pushes or stashes.
 - It skips a linked worktree, because the worktree gets the files when its base branch is merged. `--worktrees` includes it.
 - It skips a project with uncommitted changes in `.claude` or `.trc`. `--force` includes it.
 - It skips the toolkit repo. Use `tricycle dogfood` there.
-- A local edit is a managed file that differs from its lock checksum. `update` saves it to `.trc/local/backup/<UTC timestamp>/<path>` before the overwrite.
+- `update` never changes a local edit. A local edit is a managed file with content that trc did not write.
+- `update` writes the new version of a kept file to `.trc/local/incoming/<path>`. The `KEPT` column of `update --all` counts the kept files.
+- `tricycle update --take <path>` replaces a kept file. It first saves the old file to `.trc/local/backup/<UTC timestamp>/<path>`.
+- `--take` and `--take-all` do not work with `--all`. Take files in one project at a time.
+- `tricycle projects` shows `-` in `BEHIND` and `LOCAL EDITS` for the toolkit repo.
 - `TRICYCLE_REGISTRY` names a different registry file. `TRICYCLE_NO_REGISTRY=1` stops registration.
 
 ## Generated Files Are Never Hand-Edited
 
-Every file below is an output. A hand edit to one is discarded the next time its command runs. Make every change in the source column, then regenerate.
+Every file below is an output. Make every change in the source column, then regenerate.
 
 | Output | Written by | Change it in |
 |--------|-----------|--------------|
-| `.claude/settings.json` | `tricycle generate settings` | `tricycle.config.yml` |
+| `.claude/settings.json` | `tricycle generate settings` (also run by `update`) | `tricycle.config.yml` |
 | `.mcp.json` | `tricycle generate mcp` | `tricycle.config.yml` |
 | `CLAUDE.md` | `tricycle generate claude-md` | `tricycle.config.yml`, `generators/sections/` |
 | `.claude/commands/trc.*.md` | `tricycle assemble` (also run by `update`) | custom blocks in `.trc/blocks/custom/`, `workflow.blocks` in `tricycle.config.yml` |
-| Core copies in `.trc/`, `.claude/hooks/`, `.claude/skills/` | `tricycle update` | upstream `core/` in tricycle-pro |
+| Core copies in `.trc/`, `.claude/hooks/`, `.claude/skills/`, `.claude/agents/` | `tricycle update` | upstream `core/` in tricycle-pro |
 
-`tricycle update` overwrites every core copy that differs from core and removes the copies core no longer ships. It first saves each local edit below `.trc/local/backup/`. A repo-specific need goes into the config, a custom block, or a repo-owned hook script, never into a core copy or an output.
+`tricycle update` is nondestructive. `init`, `add`, `assemble` and `generate settings` follow the same rule.
+
+- trc replaces or removes a file only when it can prove that it wrote the content.
+- Proof 1: the sha256 of the file is in `bin/manifest.sums`. This file lists every file version that the toolkit released.
+- Proof 2: the checksum of the file is in `.tricycle.lock`. trc wrote the file on this machine.
+- Proof 3: `trc.plan.md` or `trc.implement.md` is the assembly of the current blocks and config of the project.
+- All other content is a local edit. trc keeps the file as it is and prints a `KEPT` line.
+- trc writes the new version to `.trc/local/incoming/<path>`.
+- Run `diff <path> .trc/local/incoming/<path>` to see the difference.
+- Run `tricycle update --take <path>` to replace the file with the new version.
+- `--take` first saves the old file to `.trc/local/backup/<UTC timestamp>/<path>`. `--take-all` takes every kept file.
+- A kept `.claude/settings.json` does not register new hooks. Take or merge the incoming file.
+- A kept local block goes into the assembled commands.
+- A kept file that trc no longer ships stays. `--take` removes it and saves a copy.
+- An empty file is a local edit, unless the lock holds its checksum.
+- `update` never touches a file that core does not ship.
+
+`tricycle generate mcp` and `tricycle generate claude-md` do not follow this rule. Each one replaces its whole output file.
+
+A repo-specific need goes into the config, a custom block, or a repo-owned hook script. A local edit of a core copy stops the updates of that file.
 
 ## Configuration
 
@@ -712,6 +739,8 @@ tricycle graphify mcp-stop  [--run-id X]   # unregister graphify from .mcp.json
 tricycle-pro/
 ├── bin/
 │   ├── tricycle              # CLI entry point
+│   ├── build-manifest.sh     # Writes manifest.sums from the git history (run before a release)
+│   ├── manifest.sums         # The sha256 of every released file version
 │   └── lib/                  # CLI libraries (yaml, json, helpers, templates, assembly)
 ├── core/
 │   ├── agents/               # Subagents (trc-spec-validator, trc-goal-verifier)
@@ -740,6 +769,8 @@ Tricycle Pro is built with itself. The `specs/` directory holds the artifacts of
 **[`002-shell-only-cli`](specs/002-shell-only-cli/)** — Rewrote the CLI as pure Bash with zero npm/Node.js dependencies. Defined CLI interface contracts and migration strategy from the Node.js version.
 
 **[`003-workflow-chains-blocks`](specs/003-workflow-chains-blocks/)** — The blocks and chains system itself. Decomposed all commands into 22 pluggable blocks, added configurable workflow chains, build-time assembly, and companion blocks.
+
+A change to a file below `core/` or `modules/` needs a new `bin/manifest.sums`. Run `bin/build-manifest.sh` in a full git clone before the release commit. `tests/test-manifest.sh` fails when the manifest is stale.
 
 Browse `specs/` for more history: the skills system, the audit command, session hooks and others. Release 1.0 removed `/trc.headless`, configurable chains and companion blocks.
 

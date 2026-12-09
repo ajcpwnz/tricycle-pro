@@ -1149,7 +1149,7 @@ echo "Session-context cap:"
 run_test "session-context max_chars is configurable, not a magic constant (tests/test-session-context-max-chars.sh)" \
   bash "$REPO_ROOT/tests/test-session-context-max-chars.sh"
 
-# ── Project registry, update backups, update --all ──
+# ── Project registry, nondestructive update, update --all ──
 
 echo ""
 echo "Projects and safe update:"
@@ -1157,8 +1157,11 @@ echo "Projects and safe update:"
 run_test "registry, projects list/scan/forget, -C, lock toolkit version (tests/test-projects.sh)" \
   bash "$REPO_ROOT/tests/test-projects.sh"
 
-run_test "update saves local edits, fails before write, keeps repo files (tests/test-update-backup.sh)" \
-  bash "$REPO_ROOT/tests/test-update-backup.sh"
+run_test "update keeps local edits, takes on request, fails before write (tests/test-update-nondestructive.sh)" \
+  bash "$REPO_ROOT/tests/test-update-nondestructive.sh"
+
+run_test "bin/manifest.sums holds every current file version (tests/test-manifest.sh)" \
+  bash "$REPO_ROOT/tests/test-manifest.sh"
 
 run_test "update --all skips, isolates failures, never commits (tests/test-update-all.sh)" \
   bash "$REPO_ROOT/tests/test-update-all.sh"
