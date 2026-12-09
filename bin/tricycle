@@ -124,6 +124,16 @@ while [ $# -gt 0 ]; do
       fi
       POSITIONALS+=("$1"); shift
       ;;
+    # `tricycle update-self …` parses its own flags (--check, --force).
+    # As the first word it takes every later arg.
+    update-self)
+      if [ "${#POSITIONALS[@]}" -eq 0 ]; then
+        POSITIONALS+=("$1"); shift
+        while [ $# -gt 0 ]; do POSITIONALS+=("$1"); shift; done
+        break
+      fi
+      POSITIONALS+=("$1"); shift
+      ;;
     -*) error "Unknown option: $1"; exit 1 ;;
     *) POSITIONALS+=("$1"); shift ;;
   esac
@@ -152,7 +162,7 @@ Usage:
   tricycle projects [--json]          List each registered project with its toolkit version
   tricycle projects scan [<dir>...]   Register the projects below <dir> (default: the home directory)
   tricycle projects forget <path>     Remove one project from the registry
-  tricycle update-self                Update the tricycle CLI itself
+  tricycle update-self [--check] [--force]  Replace the tricycle CLI with the newest version (--check only compares)
   tricycle dogfood [--yes]            Mirror this repo's core/ into .trc/ and .claude/ (contributor-only)
   tricycle assemble [--dry-run]        Assemble commands from blocks based on workflow config
   tricycle skills list                 List installed skills with source and status
@@ -1480,65 +1490,179 @@ cmd_goal() {
   goal_main ${POSITIONALS[@]+"${POSITIONALS[@]:1}"}
 }
 
+# Compare two dotted numeric versions. Prints -1, 0 or 1 (a < b, a = b, a > b).
+# Components compare as numbers, a missing component counts as 0, and a
+# leading "v" is ignored. A non-numeric component counts as 0.
+version_cmp() {
+  local a="${1#v}" b="${2#v}"
+  local i n x y
+  local -a pa pb
+  IFS=. read -r -a pa <<< "$a" || true
+  IFS=. read -r -a pb <<< "$b" || true
+  n=${#pa[@]}
+  [ "${#pb[@]}" -gt "$n" ] && n=${#pb[@]}
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    x="${pa[$i]:-0}"; y="${pb[$i]:-0}"
+    x="${x%%[!0-9]*}"; y="${y%%[!0-9]*}"
+    x=$((10#${x:-0})); y=$((10#${y:-0}))
+    if [ "$x" -lt "$y" ]; then echo "-1"; return 0; fi
+    if [ "$x" -gt "$y" ]; then echo "1"; return 0; fi
+    i=$((i + 1))
+  done
+  echo "0"
+}
+
 cmd_update_self() {
   local tarball_url="${TRICYCLE_REPO:-https://github.com/ajcpwnz/tricycle-pro/archive/main.tar.gz}"
+  local check=0 force=0 arg
+
+  for arg in ${POSITIONALS[@]+"${POSITIONALS[@]:1}"}; do
+    case "$arg" in
+      --check) check=1 ;;
+      --force) force=1 ;;
+      -h|--help) show_help; return 0 ;;
+      *) error "Unknown option for update-self: $arg"; exit 1 ;;
+    esac
+  done
 
   command -v curl >/dev/null 2>&1 || { error "curl is required for update-self."; exit 1; }
 
-  echo ""
-  echo "Checking for updates..."
-
-  local tmpdir
-  tmpdir=$(mktemp -d)
-
-  curl -sL "$tarball_url" | tar xz -C "$tmpdir" --strip-components=1
-
-  local remote_version="unknown"
-  if [ -f "$tmpdir/VERSION" ]; then
-    remote_version=$(cat "$tmpdir/VERSION" | tr -d '[:space:]')
+  # A git checkout is updated with git. The swap below would delete the
+  # clone, with its history and any local work.
+  if [ $check -eq 0 ] && [ -e "$TOOLKIT_ROOT/.git" ]; then
+    error "$TOOLKIT_ROOT is a git checkout. Use \"git pull\" there instead of update-self."
+    exit 1
   fi
 
-  if [ "$remote_version" = "$VERSION" ]; then
+  if [ $check -eq 0 ]; then
+    echo ""
+    echo "Checking for updates..."
+  fi
+
+  # The stage directory is outside the toolkit root. It holds the tarball,
+  # a throwaway unpack for the version read, and the finalize script.
+  local stage
+  stage=$(mktemp -d)
+  local tarball="$stage/src.tar.gz"
+
+  if ! curl -fsSL "$tarball_url" -o "$tarball"; then
+    rm -rf "$stage"
+    error "Could not download $tarball_url"
+    exit 1
+  fi
+
+  mkdir "$stage/peek"
+  if ! tar xzf "$tarball" -C "$stage/peek" --strip-components=1 2>/dev/null; then
+    rm -rf "$stage"
+    error "Could not unpack the downloaded tarball."
+    exit 1
+  fi
+
+  local remote_version=""
+  if [ -f "$stage/peek/VERSION" ]; then
+    remote_version=$(tr -d '[:space:]' < "$stage/peek/VERSION")
+  fi
+  rm -rf "$stage/peek"
+
+  if [ -z "$remote_version" ]; then
+    rm -rf "$stage"
+    error "The downloaded tarball has no VERSION. Nothing changed."
+    exit 1
+  fi
+
+  local order
+  order=$(version_cmp "$remote_version" "${VERSION:-0}")
+
+  if [ $check -eq 1 ]; then
+    rm -rf "$stage"
+    echo "installed: ${VERSION:-unknown}"
+    echo "available: ${remote_version}"
+    case "$order" in
+      0)  echo "up to date" ;;
+      1)  echo "update available" ;;
+      *)  echo "installed is newer" ;;
+    esac
+    return 0
+  fi
+
+  if [ "$order" = "0" ]; then
     echo "Already up to date (v${VERSION})."
     echo ""
-    rm -rf "$tmpdir"
+    rm -rf "$stage"
     return 0
+  fi
+
+  if [ "$order" = "-1" ] && [ $force -eq 0 ]; then
+    rm -rf "$stage"
+    error "Available version v${remote_version} is lower than installed v${VERSION}. Nothing changed. Use --force to install v${remote_version}."
+    exit 1
   fi
 
   echo "Updating: v${VERSION:-unknown} → v${remote_version}"
 
-  # Hand the copy off to a standalone finalize script and `exec` into it,
-  # so the old bin/tricycle process is replaced BEFORE the rm -rf + cp -R
-  # over its own file tree. Without this, bash continues parsing the
-  # partially-overwritten script and emits "unexpected EOF" noise.
-  local finalize="$tmpdir/.tricycle-update-finalize.sh"
+  # Hand the swap off to a standalone finalize script and `exec` into it,
+  # so the old bin/tricycle process is replaced BEFORE its own file tree
+  # is replaced. Without this, bash continues parsing a script that is no
+  # longer there and emits "unexpected EOF" noise.
+  #
+  # The finalize script lives in the stage directory, outside the toolkit
+  # root, and uses no file from the tree that it replaces. It unpacks the
+  # tarball into a sibling of the toolkit root (same filesystem, so each
+  # mv is a rename), validates the new tree, then swaps the two trees.
+  # Files that upstream removed do not survive, and the root path stays
+  # the same, so a symlink on PATH stays valid.
+  local finalize="$stage/tricycle-update-finalize.sh"
   cat > "$finalize" <<'FINALIZE'
 #!/usr/bin/env bash
-set -e
-tmpdir="$1"
-toolkit_root="$2"
-remote_version="$3"
+set -u
 
-cp -R "$tmpdir/bin/" "$toolkit_root/bin/"
-cp "$tmpdir/VERSION" "$toolkit_root/VERSION"
-[ -f "$tmpdir/install.sh" ] && cp "$tmpdir/install.sh" "$toolkit_root/install.sh"
+main() {
+  local stage="$1" root="$2" remote_version="$3"
+  local tarball="$stage/src.tar.gz"
+  local new="$root.new.$$" old="$root.old.$$"
 
-for dir in core generators modules presets; do
-    if [ -d "$tmpdir/$dir" ]; then
-        rm -rf "$toolkit_root/$dir"
-        cp -R "$tmpdir/$dir" "$toolkit_root/$dir"
-    fi
-done
+  fail() {
+    echo "Error: $*" >&2
+    rm -rf "$new" "$stage"
+    exit 1
+  }
 
-chmod +x "$toolkit_root/bin/tricycle" "$toolkit_root/bin/lib/"*.sh
+  cd / 2>/dev/null || true
 
-rm -rf "$tmpdir"
+  rm -rf "$new"
+  mkdir "$new" || fail "Could not create $new. Nothing changed."
+  tar xzf "$tarball" -C "$new" --strip-components=1 2>/dev/null \
+    || fail "Could not unpack the update. Nothing changed."
 
-printf 'Updated to v%s.\n\n' "$remote_version"
+  # Validate the new tree before the old tree is touched.
+  [ -f "$new/bin/tricycle" ] \
+    || fail "The update has no bin/tricycle. Nothing changed."
+  [ -n "$(tr -d '[:space:]' < "$new/VERSION" 2>/dev/null)" ] \
+    || fail "The update has no VERSION. Nothing changed."
+  bash -n "$new/bin/tricycle" 2>/dev/null \
+    || fail "bin/tricycle in the update has a syntax error. Nothing changed."
+
+  chmod +x "$new/bin/tricycle"
+  chmod +x "$new/bin/lib/"*.sh 2>/dev/null || true
+
+  mv "$root" "$old" || fail "Could not move $root aside. Nothing changed."
+  if ! mv "$new" "$root"; then
+    mv "$old" "$root" || echo "Error: the old tree is at $old. Move it back to $root." >&2
+    fail "Could not put the new tree in place. The old tree is restored."
+  fi
+  rm -rf "$old" "$stage"
+
+  printf 'Updated to v%s.\n' "$remote_version"
+  printf 'Run tricycle projects to see which projects are behind.\n\n'
+}
+
+main "$@"
+exit 0
 FINALIZE
   chmod +x "$finalize"
 
-  exec "$finalize" "$tmpdir" "$TOOLKIT_ROOT" "$remote_version"
+  exec "$finalize" "$stage" "$TOOLKIT_ROOT" "$remote_version"
 }
 
 # ─── Dogfood (TRI-33) ────────────────────────────────────────────────────────
