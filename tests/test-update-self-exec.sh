@@ -143,6 +143,19 @@ TRICYCLE_REPO="file://$R_LOW" "$T2/bin/tricycle" update-self --force >/dev/null 
 [ "$(cat "$T2/VERSION")" = "1.0.9" ] || fail "--force did not install the lower version"
 assert_no_siblings "$T2"
 
+# An equal version changes nothing, and --force installs it again. The second
+# case removes the stale files that an older, merging update-self left behind.
+echo stale > "$T2/STALE2.txt"
+OUT=$(TRICYCLE_REPO="file://$R_LOW" "$T2/bin/tricycle" update-self 2>&1) \
+    || fail "update-self on an equal version exited non-zero: $OUT"
+printf '%s' "$OUT" | grep -q 'Already up to date' || fail "equal version did not say 'Already up to date': $OUT"
+[ -e "$T2/STALE2.txt" ] || fail "equal version without --force changed the tree"
+TRICYCLE_REPO="file://$R_LOW" "$T2/bin/tricycle" update-self --force >/dev/null 2>&1 \
+    || fail "--force on an equal version exited non-zero"
+[ ! -e "$T2/STALE2.txt" ] || fail "--force on an equal version left a stale file"
+[ "$(cat "$T2/VERSION")" = "1.0.9" ] || fail "--force on an equal version changed the version"
+assert_no_siblings "$T2"
+
 # A tarball with a syntax error in bin/tricycle changes nothing.
 BAD_SRC="$TMP/rbad/tricycle-pro-main"
 mkdir -p "$BAD_SRC/bin/lib"

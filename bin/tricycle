@@ -1586,7 +1586,9 @@ cmd_update_self() {
     return 0
   fi
 
-  if [ "$order" = "0" ]; then
+  # --force installs the same version again. This removes the files that an
+  # older update-self, which merged the trees, left behind.
+  if [ "$order" = "0" ] && [ $force -eq 0 ]; then
     echo "Already up to date (v${VERSION})."
     echo ""
     rm -rf "$stage"

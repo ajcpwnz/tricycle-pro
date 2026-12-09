@@ -423,6 +423,7 @@ tricycle projects              # see which projects are behind
 - `update-self` replaces the whole toolkit directory. It keeps no file from the old version.
 - It checks the new version before the swap. A broken download leaves the old version in place.
 - It refuses a lower version. Use `--force` to install it.
+- `--force` also installs the same version again. Use it once after an upgrade from 1.2.0 or older, to remove old files.
 - It refuses a toolkit that is a git checkout. Use `git pull` there.
 - The project registry is in `~/.config/tricycle/projects`, outside the toolkit, so the upgrade keeps it.
 
