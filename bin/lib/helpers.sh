@@ -25,8 +25,15 @@ sha256_str() {
   printf '%s' "$1" | $SHA_CMD | cut -c1-16
 }
 
+# Every lock checksum comes from sha256_file: the hash of the file's bytes.
 sha256_file() {
   $SHA_CMD "$1" | cut -c1-16
+}
+
+# The checksum that older versions wrote for an installed file: the hash of
+# the content with the trailing newlines removed. Only read, never written.
+sha256_legacy() {
+  sha256_str "$(cat "$1")"
 }
 
 # ─── Config Access ───────────────────────────────────────────────────────────
@@ -185,6 +192,7 @@ load_config() {
     exit 1
   fi
   CONFIG_DATA=$(parse_yaml "$config_path")
+  registry_add "$CWD" || true
 
   # Check for local override file
   local override_path="$CWD/tricycle.config.local.yml"
@@ -300,17 +308,22 @@ choose() {
 LOCK_VERSION="0.1.0"
 LOCK_INSTALLED=""
 LOCK_FILES=""
+# LOCK_TOOLKIT: the toolkit version that last ran init or update here.
+LOCK_TOOLKIT=""
 
 load_lock() {
   local lock_path="$CWD/.tricycle.lock"
   LOCK_VERSION="0.1.0"
   LOCK_INSTALLED="$(date +%Y-%m-%d)"
   LOCK_FILES=""
+  LOCK_TOOLKIT=""
 
   [ -f "$lock_path" ] || return 0
 
   LOCK_VERSION=$(awk '/"version"/ { gsub(/.*: *"/, ""); gsub(/".*/, ""); print; exit }' "$lock_path")
   LOCK_INSTALLED=$(awk '/"installed"/ { gsub(/.*: *"/, ""); gsub(/".*/, ""); print; exit }' "$lock_path")
+  LOCK_TOOLKIT=$(awk '/"files"/ { exit }
+    /^[[:space:]]*"toolkit"[[:space:]]*:/ { gsub(/.*: *"/, ""); gsub(/".*/, ""); print; exit }' "$lock_path")
 
   LOCK_FILES=$(awk '
     BEGIN { in_files = 0; cur = ""; cs = "" }
@@ -340,6 +353,7 @@ save_lock() {
     printf '{\n'
     printf '  "version": "%s",\n' "$LOCK_VERSION"
     printf '  "installed": "%s",\n' "$LOCK_INSTALLED"
+    [ -n "$LOCK_TOOLKIT" ] && printf '  "toolkit": "%s",\n' "$LOCK_TOOLKIT"
     printf '  "files": {'
 
     local first=1
@@ -383,6 +397,85 @@ lock_set() {
   else
     LOCK_FILES="${filtered}"$'\n'"${new_entry}"
   fi
+}
+
+# The lock checksum of a path, or nothing.
+lock_get() {
+  printf '%s\n' "$LOCK_FILES" | awk -F'\t' -v p="$1" '$1 == p { v = $2 } END { printf "%s", v }'
+}
+
+# ─── Local edits and backups ─────────────────────────────────────────────────
+# A local edit is a file on disk whose content does not match its lock
+# checksum. A checksum in the legacy form also counts as a match. A file with
+# no lock entry counts as a local edit, because nothing says it is unchanged.
+
+file_edited() { # <rel path>
+  local rel="$1" cs
+  [ -f "$CWD/$rel" ] || return 1
+  cs=$(lock_get "$rel")
+  [ -n "$cs" ] || return 0
+  [ "$(sha256_file "$CWD/$rel")" = "$cs" ] && return 1
+  [ "$(sha256_legacy "$CWD/$rel")" = "$cs" ] && return 1
+  return 0
+}
+
+# lock_scan — compare every lock-tracked file on disk with its lock checksum.
+# Prints "EDIT\t<path>" for a local edit, and "LEGACY\t<path>\t<checksum>" for
+# an unchanged file whose lock checksum has the legacy form.
+lock_scan() {
+  [ -n "$LOCK_FILES" ] || return 0
+  local rel cs cur want list="" mism tmp i=0
+  while IFS=$'\t' read -r rel cs; do
+    if [ -n "$rel" ] && [ -f "$CWD/$rel" ]; then list="$list$rel"$'\n'; fi
+  done <<< "$LOCK_FILES"
+  [ -n "$list" ] || return 0
+
+  # One hash run for all files. Lines: "<path>\t<current>\t<lock checksum>".
+  mism=$(awk -F'\t' '
+    NR == FNR { want[$1] = $2; next }
+    { h = substr($0, 1, 16); p = substr($0, 67)
+      if ((p in want) && want[p] != h) printf "%s\t%s\t%s\n", p, h, want[p] }
+  ' <(printf '%s\n' "$LOCK_FILES") <(cd "$CWD" && printf '%s' "$list" | tr '\n' '\0' | xargs -0 $SHA_CMD))
+  [ -n "$mism" ] || return 0
+
+  # Legacy checksums of the mismatches, again in one hash run.
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/tricycle-scan-XXXXXX")
+  while IFS=$'\t' read -r rel cur want; do
+    i=$((i + 1))
+    printf '%s' "$(<"$CWD/$rel")" > "$tmp/$i"
+  done <<< "$mism"
+  awk -F'\t' '
+    NR == FNR { split($0, a, " "); leg[a[2]] = substr(a[1], 1, 16); next }
+    { if (leg[FNR] == $3) printf "LEGACY\t%s\t%s\n", $1, $2; else printf "EDIT\t%s\n", $1 }
+  ' <(cd "$tmp" && $SHA_CMD [0-9]*) <(printf '%s\n' "$mism")
+  rm -rf "$tmp"
+}
+
+# lock_apply_scan <lock_scan output> — give each LEGACY entry its new checksum.
+# The order of the entries stays.
+lock_apply_scan() {
+  case "$1" in *LEGACY*) ;; *) return 0 ;; esac
+  LOCK_FILES=$(awk -F'\t' -v OFS='\t' '
+    NR == FNR { if ($1 == "LEGACY") n[$2] = $3; next }
+    ($1 in n) { $2 = n[$1] }
+    { print }
+  ' <(printf '%s\n' "$1") <(printf '%s\n' "$LOCK_FILES"))
+}
+
+BACKUP_STAMP=""
+BACKUP_COUNT=0
+BACKUP_LAST=""
+
+# backup_file <rel path> — copy the file to .trc/local/backup/<UTC stamp>/<rel
+# path>. One stamp per run. Sets BACKUP_LAST to the copy's relative path.
+backup_file() {
+  local rel="$1"
+  [ -f "$CWD/$rel" ] || return 0
+  [ -n "$BACKUP_STAMP" ] || BACKUP_STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+  BACKUP_LAST=".trc/local/backup/$BACKUP_STAMP/$rel"
+  mkdir -p "$(dirname "$CWD/$BACKUP_LAST")"
+  cp -p "$CWD/$rel" "$CWD/$BACKUP_LAST"
+  BACKUP_COUNT=$((BACKUP_COUNT + 1))
 }
 
 # ─── Skills ──────────────────────────────────────────────────────────────────
@@ -441,6 +534,16 @@ install_skills() {
       # A disabled skill that trc installed is removed; a repo's own copy stays.
       if [ -d "$CWD/$dest_rel_base/$skill_name" ]; then
         if lock_has "$dest_rel_base/$skill_name/SKILL.md"; then
+          local bp
+          while IFS=$'\t' read -r bp _; do
+            case "$bp" in
+              "$dest_rel_base/$skill_name/"*)
+                if file_edited "$bp"; then
+                  backup_file "$bp"
+                  info "REMOVE $bp (local edit saved to $BACKUP_LAST)"
+                fi ;;
+            esac
+          done <<< "$LOCK_FILES"
           rm -rf "${CWD:?}/$dest_rel_base/$skill_name"
           LOCK_FILES=$(echo "$LOCK_FILES" | awk -F'\t' -v p="$dest_rel_base/$skill_name/" 'index($1, p) != 1' | sed '/^$/d')
           info "REMOVE $dest_rel_base/$skill_name (disabled)"
@@ -471,7 +574,7 @@ install_skills() {
       fi
       # Lock SOURCE as it is, so it reads as clean on the next run.
       lock_set "$dest_rel_base/$skill_name/SOURCE" \
-        "$(sha256_str "$(cat "$dest_skill/SOURCE")")"
+        "$(sha256_file "$dest_skill/SOURCE")"
     fi
   done
 }
@@ -540,7 +643,7 @@ fetch_external_skill() {
       commit=$(git -C "$tmpdir" rev-parse HEAD 2>/dev/null || echo "")
       generate_source_file "$dest_skill" "$source_uri" "$commit"
       lock_set "$dest_base/$skill_name/SOURCE" \
-        "$(sha256_str "$(cat "$dest_skill/SOURCE")")" "false"
+        "$(sha256_file "$dest_skill/SOURCE")" "false"
       info "WRITE $dest_base/$skill_name/SOURCE"
 
       rm -rf "$tmpdir"
@@ -564,7 +667,7 @@ fetch_external_skill() {
 
       generate_source_file "$dest_skill" "$source_uri" ""
       lock_set "$dest_base/$skill_name/SOURCE" \
-        "$(sha256_str "$(cat "$dest_skill/SOURCE")")" "false"
+        "$(sha256_file "$dest_skill/SOURCE")" "false"
       info "FETCH local:$path"
       info "WRITE $dest_base/$skill_name/SOURCE"
       ;;
@@ -581,15 +684,20 @@ fetch_external_skill() {
 install_file() {
   local src="$1" dest_rel="$2"
   local dest="$CWD/$dest_rel"
-  local content checksum
+  local checksum saved=""
 
-  content=$(cat "$src")
-  checksum=$(sha256_str "$content")
+  checksum=$(sha256_file "$src")
 
   # An identical file is not rewritten.
   if cmp -s "$src" "$dest"; then
     lock_set "$dest_rel" "$checksum"
     return 0
+  fi
+
+  # A local edit is saved before the file is overwritten.
+  if [ -f "$dest" ] && file_edited "$dest_rel"; then
+    backup_file "$dest_rel"
+    saved="$BACKUP_LAST"
   fi
 
   # Copy the bytes, then rename: a hook that another session runs at this
@@ -602,7 +710,11 @@ install_file() {
   mv -f "$dest.tmp.$$" "$dest"
 
   lock_set "$dest_rel" "$checksum"
-  info "WRITE $dest_rel"
+  if [ -n "$saved" ]; then
+    info "OVERWRITE $dest_rel (local edit saved to $saved)"
+  else
+    info "WRITE $dest_rel"
+  fi
   return 0
 }
 

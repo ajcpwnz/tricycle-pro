@@ -27,8 +27,9 @@ cmd_assemble() {
   echo "Assembling commands from blocks..."
 
   # Run assembly with project-local blocks and output
-  local blocks_dir="$CWD/.trc/blocks"
-  local output_dir="$CWD/.claude/commands"
+  # `tricycle update` sets ASSEMBLE_* to assemble into a stage directory.
+  local blocks_dir="${ASSEMBLE_BLOCKS_DIR:-$CWD/.trc/blocks}"
+  local output_dir="${ASSEMBLE_OUTPUT_DIR:-$CWD/.claude/commands}"
 
   # Fall back to core blocks if .trc/blocks doesn't exist
   if [ ! -d "$blocks_dir" ]; then
@@ -57,7 +58,7 @@ cmd_assemble() {
         tmp_config=$(mktemp "${TMPDIR:-/tmp}/tricycle-merged-XXXXXX.yml")
         flat_to_yaml "$merged_data" > "$tmp_config"
 
-        local local_output="$CWD/.trc/local/commands"
+        local local_output="${ASSEMBLE_LOCAL_OUTPUT_DIR:-$CWD/.trc/local/commands}"
         mkdir -p "$local_output"
 
         echo "  Assembling local overlay from merged config..."

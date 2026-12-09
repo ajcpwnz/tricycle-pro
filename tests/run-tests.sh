@@ -7,6 +7,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CLI="$REPO_ROOT/bin/tricycle"
 
+# Every CLI run in the suite registers its project here, not in the real
+# registry below the home directory.
+export TRICYCLE_REGISTRY="${TMPDIR:-/tmp}/tricycle-test-registry.$$"
+
 PASS=0
 FAIL=0
 TOTAL=0
@@ -1142,6 +1146,22 @@ echo "Session-context cap:"
 
 run_test "session-context max_chars is configurable, not a magic constant (tests/test-session-context-max-chars.sh)" \
   bash "$REPO_ROOT/tests/test-session-context-max-chars.sh"
+
+# ── Project registry, update backups, update --all ──
+
+echo ""
+echo "Projects and safe update:"
+
+run_test "registry, projects list/scan/forget, -C, lock toolkit version (tests/test-projects.sh)" \
+  bash "$REPO_ROOT/tests/test-projects.sh"
+
+run_test "update saves local edits, fails before write, keeps repo files (tests/test-update-backup.sh)" \
+  bash "$REPO_ROOT/tests/test-update-backup.sh"
+
+run_test "update --all skips, isolates failures, never commits (tests/test-update-all.sh)" \
+  bash "$REPO_ROOT/tests/test-update-all.sh"
+
+rm -f "$TRICYCLE_REGISTRY"
 
 # ── Summary ──
 
