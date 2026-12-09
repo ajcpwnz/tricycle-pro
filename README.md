@@ -17,7 +17,7 @@ trc is opt-in. A developer who never runs a trc command still works with the pro
 
 ```bash
 # Install
-curl -fsSL https://raw.githubusercontent.com/ajcpwnz/tricycle-pro/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ajcpwnz/tricycle-pro/main/install.sh | bash -s -- --install
 
 # Initialize a project
 tricycle init
@@ -394,7 +394,8 @@ tricycle projects scan [<dir>...]   # Register the projects below <dir> (default
 tricycle projects forget <path>     # Remove one project from the registry
 tricycle -C <dir> <command>         # Run the command as if started in <dir>
 tricycle dogfood [--yes]            # Mirror core/ into this repo, remove dropped copies (tricycle-pro only)
-tricycle update-self                # Update CLI itself
+tricycle update-self                # Replace the CLI with the newest version
+tricycle update-self --check        # Compare the installed and the newest version, change nothing
 tricycle validate                   # Validate configuration
 tricycle graphify <sub>             # Manage optional graphify integration
 ```
@@ -406,6 +407,35 @@ The last line of `tricycle goal check` is the verdict:
 | `GOAL MET <id> base=<hash> head=<sha>` | 0 | Each item is done. |
 | `GOAL MET, <n> PENDING USER <id> ...` | 2 | Skips or manual proofs wait for the user. |
 | `GOAL NOT MET <id> ... open=<n>` | 1 | An item is open, or a baseline item is missing or changed. |
+
+## Upgrade and Uninstall
+
+The installer puts the toolkit in `~/.tricycle-pro` and a `tricycle` symlink on your `PATH`.
+
+**Upgrade the CLI:**
+
+```bash
+tricycle update-self --check   # compare versions
+tricycle update-self           # replace the toolkit
+tricycle projects              # see which projects are behind
+```
+
+- `update-self` replaces the whole toolkit directory. It keeps no file from the old version.
+- It checks the new version before the swap. A broken download leaves the old version in place.
+- It refuses a lower version. Use `--force` to install it.
+- It refuses a toolkit that is a git checkout. Use `git pull` there.
+- The project registry is in `~/.config/tricycle/projects`, outside the toolkit, so the upgrade keeps it.
+
+**Uninstall:**
+
+```bash
+rm -rf ~/.tricycle-pro
+rm "$(command -v tricycle)"
+rm -rf ~/.config/tricycle
+```
+
+Then remove the `# Tricycle Pro` lines from your shell rc file, if the installer added them.
+The files in your projects stay. Delete `.trc/`, `.tricycle.lock`, `tricycle.config.yml` and the `trc.*` files under `.claude/` to remove them.
 
 ## Many projects on one machine
 

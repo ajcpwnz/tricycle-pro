@@ -1042,6 +1042,8 @@ run_test "update survives skipped files + skill SOURCE stays clean (tests/test-u
 
 run_test "tricycle update-self exec-finalize avoids self-replace race (tests/test-update-self-exec.sh)" \
   bash "$REPO_ROOT/tests/test-update-self-exec.sh"
+run_test "install.sh swaps the tree, fish gets fish_add_path (tests/test-install-sh.sh)" \
+  bash "$REPO_ROOT/tests/test-install-sh.sh"
 
 # ── band-run.sh (/trc.band) ──
 
