@@ -123,9 +123,13 @@ choices.
   source files, the constraints, and what is out of scope.
 - **Proposed Solution:** the approach, each decision with the alternative it beat,
   and the risks.
-- **Checklist:** one line per outcome, each naming its proof. An outcome is
-  something a reviewer can observe ("the export endpoint returns 403 for a viewer").
-  An edit instruction ("change line 40") is not an outcome.
+- **Checklist:** one line per outcome, each with an id `C<n>` and its proof. An
+  outcome is something a reviewer can observe ("the export endpoint returns 403 for
+  a viewer"). An edit instruction ("change line 40") is not an outcome.
+  - A runnable proof is the default: `verify:` and a shell command in backticks
+    that exits 0 when the outcome is true.
+  - A manual proof uses `verify(manual):` and gives the reason that no command
+    proves the outcome. It waits for the user's approval.
 - **Open Questions:** must be empty before the spec can pass.
 - **Implementer Notes:** leave empty. Validation fills it.
 
@@ -177,6 +181,11 @@ set the `status` property to the same value.
   note with the properties `status`, `source` and `tags: [spec]`. With `none`,
   write no frontmatter. If a ticket exists, add a comment on it with the
   vault-relative path of the note. Do not create a ticket.
+
+In repo and obsidian mode, run `tricycle goal freeze <spec id>` after the spec is
+stored. The command gives an id to each item that has none, and writes the
+baseline. Show its `BASELINE` line to the user. In linear mode, skip this step:
+the goal gate is not available for that store.
 
 Report the spec location, its status, and the validator verdict. Do not start
 implementation: that is `/trc.implement <spec id>`.

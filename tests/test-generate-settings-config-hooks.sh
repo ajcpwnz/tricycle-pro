@@ -54,10 +54,11 @@ def cmds(event):
 pre = cmds("PreToolUse")
 assert (None, None, None) not in pre
 assert ("Bash", H + "guard-main-checkout.sh", 5) in pre, pre
+assert ("Bash", H + "guard-goal-push.sh", 900) in pre, pre
 assert ("Bash", H + "a.sh", None) in pre and ("Bash", H + "b.sh", None) in pre, pre
 assert ("mcp__.*__(save_issue|issue_write)", H + "c.sh", None) in pre, pre
 bash_entries = [e for e in hooks["PreToolUse"] if e.get("matcher") == "Bash"]
-assert len(bash_entries) == 1 and len(bash_entries[0]["hooks"]) == 3, "same-matcher hooks must share one entry"
+assert len(bash_entries) == 1 and len(bash_entries[0]["hooks"]) == 4, "same-matcher hooks must share one entry"
 assert cmds("Stop") == [(None, H + "d.sh", 10)], cmds("Stop")
 ups = [c for _, c, _ in cmds("UserPromptSubmit")]
 assert H + "rename-on-kickoff.sh" not in ups, "disabled core hook still registered"

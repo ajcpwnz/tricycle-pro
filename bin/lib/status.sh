@@ -38,8 +38,17 @@ status_scan() {
     [ -z "$filter" ] || [ "$id" = "$filter" ] || continue
     title=$(grep -m1 '^# ' "$f" | sed 's/^# //')
     state=$(grep -m1 -oE 'Status:[[:space:]]*[a-z]+' "$f" | sed 's/Status:[[:space:]]*//')
-    done=$(grep -cE '^- \[[xX]\]' "$f" || true)
-    total=$(grep -cE '^- \[[ xX]\]' "$f" || true)
+    # Count the items of the `## Checklist` section; a file without that
+    # heading is counted whole. A skipped item `[-]` counts as done.
+    read -r done total < <(LC_ALL=C awk '
+      { line = $0; sub(/\r$/, "", line) }
+      line ~ /^## / { insec = (line ~ /^## Checklist[ \t]*$/) ? 1 : 0; if (insec) has = 1 }
+      line ~ /^- \[[ xX-]\]/ {
+        d = (line ~ /^- \[[xX-]\]/) ? 1 : 0
+        all++; alld += d
+        if (insec) { sec++; secd += d }
+      }
+      END { if (has) print secd + 0, sec + 0; else print alld + 0, all + 0 }' "$f")
     progress=0
     [ "$total" -gt 0 ] && progress=$((done * 100 / total))
     if [ "$json_mode" = "1" ]; then

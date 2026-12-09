@@ -31,6 +31,9 @@ Read `tricycle.config.yml` and extract:
 - `push.pr_target` (string, default "main")
 - `push.merge_strategy` (string: squash, merge, or rebase)
 - `push.auto_merge` (boolean, default false)
+- `push.watch_ci` (boolean, default false)
+
+In linear mode, `tricycle goal` is not available: skip each `tricycle goal` step of this section.
 
 ### 2. Summarize changes
 
@@ -39,8 +42,18 @@ Present a summary to the user:
 - Files changed (count and key files)
 - Tests passed (which test suites ran and their results)
 - Version bumped (old → new)
+- Deviations, as a table from `tricycle goal check <spec id> --json`:
+  - each skipped item, with its ground and its proof
+  - each manual proof
+  - each added item
 
 ### 3. Push approval gate
+
+**Pending goal items.** A `PENDING` line of `tricycle goal check <spec id>` names a skip or a manual proof that waits for the user. This rule applies also when `push.require_approval` is false.
+1. Ask the user to approve or reject each pending item.
+2. Run `tricycle goal approve <spec id> <item>...` or `tricycle goal reject <spec id> <item>...` with the user's answer.
+3. Never run `tricycle goal approve` without the user's answer for that item.
+4. A rejected item is open again: return to the checklist section.
 
 **If `push.require_approval` is true** (default):
 1. State that you are ready to push and present the summary.
@@ -52,11 +65,21 @@ Present a summary to the user:
 
 ### 4. Push and create PR
 
+The `guard-goal-push.sh` hook blocks `git push` and `gh pr create` while `tricycle goal check` for the active goal does not exit 0. If the hook blocks, return to the checklist section. Do not bypass the hook.
+
 1. Push the branch to the remote with the `-u` flag.
 2. Create a PR targeting `push.pr_target` using `gh pr create`.
 3. Include the change summary in the PR body.
 
 **If push fails** (remote rejected, auth error, network failure): Report the error clearly and stop. Do not retry.
+
+### 4b. Watch CI (if watch_ci is true)
+
+**If `push.watch_ci` is true**, after the pull request opens:
+1. Invoke the `loop` skill in self-paced mode to watch `gh pr checks <pr-number>`.
+2. Each failed check becomes an item: run `tricycle goal add <spec id> "<outcome>" --verify "<cmd>"`. The proof command shows that the check passes.
+3. Resume the checklist section. A new push needs fresh approval (step 3).
+4. End the loop when the checks pass and `tricycle goal check <spec id>` prints `GOAL MET`. Then go to step 5.
 
 ### 5. Merge (if auto_merge is true)
 
@@ -91,6 +114,7 @@ After you check that the merge happened:
 1. Delete the scratch directory `specs/{branch}/` (local testing evidence), if it exists. The spec itself stays: in repo mode it is committed under `spec.dir`. In obsidian mode it stays in the vault and is not part of the commit. With `spec.obsidian.done: move`, move the note to `<spec.dir>/done` with the `obsidian` server.
 2. If in a worktree (`.git` is a file), note that the worktree-cleanup block (if active) handles worktree removal separately.
 3. If NOT in a worktree, switch back to the base branch and delete the feature branch locally.
+4. Run `tricycle goal clear`. It removes the active-goal mark.
 
 ### 7. Error handling
 

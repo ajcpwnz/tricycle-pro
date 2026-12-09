@@ -21,6 +21,7 @@ source "$SCRIPT_DIR/lib/helpers.sh"
 source "$SCRIPT_DIR/lib/template_engine.sh"
 source "$SCRIPT_DIR/lib/assemble.sh"
 source "$SCRIPT_DIR/lib/status.sh"
+source "$SCRIPT_DIR/lib/goal.sh"
 
 detect_sha256
 
@@ -69,6 +70,16 @@ while [ $# -gt 0 ]; do
       while [ $# -gt 0 ]; do POSITIONALS+=("$1"); shift; done
       break
       ;;
+    # `tricycle goal …` parses its own flags (--verify, --manual, --ground,
+    # --proof, --force, --json). As the first word it takes every later arg.
+    goal)
+      if [ "${#POSITIONALS[@]}" -eq 0 ]; then
+        POSITIONALS+=("$1"); shift
+        while [ $# -gt 0 ]; do POSITIONALS+=("$1"); shift; done
+        break
+      fi
+      POSITIONALS+=("$1"); shift
+      ;;
     -*) error "Unknown option: $1"; exit 1 ;;
     *) POSITIONALS+=("$1"); shift ;;
   esac
@@ -98,6 +109,7 @@ Usage:
   tricycle assemble [--dry-run]        Assemble commands from blocks based on workflow config
   tricycle skills list                 List installed skills with source and status
   tricycle status [<spec id>] [--json]  Show spec status and checklist progress
+  tricycle goal <sub> <spec id>        Checklist verdict from facts (freeze|start|check|add|skip|approve|reject|clear)
   tricycle validate                   Validate configuration and installed files
   tricycle graphify <sub>              Manage graphify integration (status|install|bootstrap|refresh|mcp-start|mcp-stop)
 
@@ -466,6 +478,9 @@ cmd_generate_settings() {
   }
 
   core_hook guard-main-checkout PreToolUse "Bash" 5
+  # No push and no PR while the active goal (.trc/goal/active) is not met.
+  # The hook runs every proof again, so its timeout is long.
+  core_hook guard-goal-push PreToolUse "Bash" 900
   # rename runs before graphify so the session label is set first; graphify
   # is a silent no-op unless integrations.graphify.enabled is true.
   core_hook rename-on-kickoff UserPromptSubmit "" 5
@@ -1216,6 +1231,10 @@ cmd_status() {
   status_scan "$filter" "$STATUS_JSON"
 }
 
+cmd_goal() {
+  goal_main ${POSITIONALS[@]+"${POSITIONALS[@]:1}"}
+}
+
 cmd_update_self() {
   local tarball_url="${TRICYCLE_REPO:-https://github.com/ajcpwnz/tricycle-pro/archive/main.tar.gz}"
 
@@ -1751,6 +1770,7 @@ case "$COMMAND" in
   generate)    cmd_generate ;;
   skills)      cmd_skills ;;
   status)      cmd_status ;;
+  goal)        cmd_goal ;;
   update)      cmd_update ;;
   update-self) cmd_update_self ;;
   dogfood)     cmd_dogfood ;;

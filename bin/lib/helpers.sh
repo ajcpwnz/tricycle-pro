@@ -618,6 +618,7 @@ core_hook_wanted() { # <name without .sh>
   done
   case "$1" in
     guard-main-checkout) [ "$(cfg_get "worktree.enabled")" = "true" ] ;;
+    guard-goal-push) [ "$(cfg_get_or "goal.push_guard" "true")" != "false" ] ;;
     style-gate) [ "$(cfg_get_or "style.artifacts" "")" = "ste-short" ] ;;
     session-context)
       # The hook injects the constitution, context.session_start.files, and the

@@ -17,9 +17,14 @@ Source: <ticket id, URL, or request> · Status: draft
 
 ## Checklist
 
-One line per outcome, never per edit. Each line names the proof.
+One line per outcome, never per edit. Each line has an id and names the proof.
 
-- [ ] <outcome> — verify: <test, command and expected result, or observed behavior>
+- [ ] C1 <outcome> — verify: `<shell command>`
+- [ ] C2 <outcome> — verify(manual): <observed behavior>
+
+A runnable proof is the default: a shell command in backticks that exits 0 when the outcome is true.
+A manual proof uses `verify(manual):`, and it waits for the user's approval.
+The implementer does not tick boxes: `tricycle goal check` writes them.
 
 ## Open Questions
 

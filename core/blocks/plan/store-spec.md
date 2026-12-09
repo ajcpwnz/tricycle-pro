@@ -23,5 +23,10 @@ order: 60
   write no frontmatter. If a ticket exists, add a comment on it with the
   vault-relative path of the note. Do not create a ticket.
 
+In repo and obsidian mode, run `tricycle goal freeze <spec id>` after the spec is
+stored. The command gives an id to each item that has none, and writes the
+baseline. Show its `BASELINE` line to the user. In linear mode, skip this step:
+the goal gate is not available for that store.
+
 Report the spec location, its status, and the validator verdict. Do not start
 implementation: that is `/trc.implement <spec id>`.

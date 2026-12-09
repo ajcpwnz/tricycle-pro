@@ -53,6 +53,30 @@ On FAIL, do not start. Report the blockers and tell the user to run
 `/trc.plan <input>`. Do not fix the spec here.
 
 
+## Goal
+
+Run `tricycle goal start <spec id>` in the directory where the work happens. The
+command marks the spec as the active goal and prints a `BASELINE` line. Its last
+line is a `/goal ...` line.
+
+Then use the first case that applies:
+
+1. **The command exits 3 (`spec.store: linear`):** the goal gate is not
+   available. Tell the user. Continue, and use the linear rule of the checklist
+   section.
+2. **`goal.enabled` in `tricycle.config.yml` is `true`, and no `/goal` is active
+   for this spec in this session:** stop the turn here.
+   - Do not start the checklist before the user submits the line.
+   - Tell the user in one sentence that Claude Code lets only the user start
+     `/goal`.
+   - End the message with the `/goal ...` line that the command printed. Write it
+     verbatim, alone on the last line, in no code fence. Claude Code often offers
+     the last line as the next prompt.
+   - When the user submits the line, continue with the next section.
+3. **All other cases:** continue without the stop. The `tricycle goal` rules of
+   the checklist section still apply.
+
+
 ## Graphify Context
 
 **Runtime gate — evaluate before acting on this block.** This block is
@@ -117,15 +141,47 @@ stale nodes after you've mutated the tree.
    for the diff summary and the evidence back, not file dumps. Keep in this session the items
    that cut across others or need a judgment call. Workers on different items run
    in parallel only when their files do not overlap.
-5. An item is done only when its proof is observed: the command ran and printed
-   the expected result, or the behavior was seen. A worker's report is a claim:
-   check its diff and re-run its proof here before you mark the item. Then mark it
-   `[x]` in the spec (the file in repo mode, the ticket description in linear
-   mode, the note in obsidian mode) with a short note of the evidence.
-   Patch the note with the `obsidian` server.
+5. An item is done only when `tricycle goal check <spec id>` reports it done.
+   The command runs each runnable proof again and writes the boxes: in the file
+   in repo mode, in the note in obsidian mode. Never write `[x]`, `[ ]` or `[-]`
+   in the checklist. A worker's report is a claim: check its diff and re-run its
+   proof here. A manual proof waits for the user's approval at the push gate.
 6. Do not stop with an open item unless it needs something only the user holds.
    In that case, name it and ask.
-7. Work the spec names nothing about is out of scope. Mention it, do not do it.
+7. Work that an outcome of the spec needs becomes an item. Run
+   `tricycle goal add <spec id> "<outcome>" --verify "<cmd>"`, or use
+   `--manual "<text>"` for a manual proof. Work that no outcome needs is out of
+   scope. Mention it, do not do it.
+8. A moot item gets a skip, with a proof that the item is moot. Run
+   `tricycle goal skip <spec id> <item> --ground gone --proof "<cmd>"` or
+   `tricycle goal skip <spec id> <item> --ground covered-by:<item> --proof "<cmd>"`.
+   The command writes `[-]` only if the proof exits 0. The skip then waits for
+   the user. The only grounds are:
+   - `gone`: the target no longer exists.
+   - `covered-by:<item>`: the proof of another item covers this item.
+
+   "Too hard", "flaky", "a failure that existed before" and "a follow-up ticket"
+   are not grounds. When in doubt, do the item. An outcome that is already true
+   is not a skip: its proof passes.
+9. No item is partly done. Split it: the item stays as written and keeps the part
+   that passes. Add the remainder with `tricycle goal add`.
+10. Never edit the text of a checklist item. Never weaken, skip or delete a test
+    to make a proof pass. A wrong proof command is a reason to stop and ask the
+    user.
+11. Before the last check, run the `trc-goal-verifier` agent (Agent tool, model
+    `opus`), one time for each round. Give it the spec, the
+    output of `git diff <validated sha>` and the output of `git status --short`.
+    This diff includes the work that is not committed. The `<validated sha>` is
+    in the status line of the spec. Give it nothing of this session's reasoning.
+    - Add each finding as an item with `tricycle goal add`, and work the item.
+      Then run the agent again.
+    - After three rounds that still return findings, stop and report to the user.
+    - On `VERDICT: CLEAN`, run `tricycle goal check <spec id>`. The work is
+      complete only when its last line starts with `GOAL MET`.
+
+**Linear mode:** `tricycle goal` is not available. Mark an item `[x]` in the
+ticket description only after you observe its proof, with a short note of the
+evidence. Add or skip an item there by hand, with the same rules.
 
 
 ## Lint and test
@@ -170,6 +226,9 @@ Read `tricycle.config.yml` and extract:
 - `push.pr_target` (string, default "main")
 - `push.merge_strategy` (string: squash, merge, or rebase)
 - `push.auto_merge` (boolean, default false)
+- `push.watch_ci` (boolean, default false)
+
+In linear mode, `tricycle goal` is not available: skip each `tricycle goal` step of this section.
 
 ### 2. Summarize changes
 
@@ -178,8 +237,18 @@ Present a summary to the user:
 - Files changed (count and key files)
 - Tests passed (which test suites ran and their results)
 - Version bumped (old → new)
+- Deviations, as a table from `tricycle goal check <spec id> --json`:
+  - each skipped item, with its ground and its proof
+  - each manual proof
+  - each added item
 
 ### 3. Push approval gate
+
+**Pending goal items.** A `PENDING` line of `tricycle goal check <spec id>` names a skip or a manual proof that waits for the user. This rule applies also when `push.require_approval` is false.
+1. Ask the user to approve or reject each pending item.
+2. Run `tricycle goal approve <spec id> <item>...` or `tricycle goal reject <spec id> <item>...` with the user's answer.
+3. Never run `tricycle goal approve` without the user's answer for that item.
+4. A rejected item is open again: return to the checklist section.
 
 **If `push.require_approval` is true** (default):
 1. State that you are ready to push and present the summary.
@@ -191,11 +260,21 @@ Present a summary to the user:
 
 ### 4. Push and create PR
 
+The `guard-goal-push.sh` hook blocks `git push` and `gh pr create` while `tricycle goal check` for the active goal does not exit 0. If the hook blocks, return to the checklist section. Do not bypass the hook.
+
 1. Push the branch to the remote with the `-u` flag.
 2. Create a PR targeting `push.pr_target` using `gh pr create`.
 3. Include the change summary in the PR body.
 
 **If push fails** (remote rejected, auth error, network failure): Report the error clearly and stop. Do not retry.
+
+### 4b. Watch CI (if watch_ci is true)
+
+**If `push.watch_ci` is true**, after the pull request opens:
+1. Invoke the `loop` skill in self-paced mode to watch `gh pr checks <pr-number>`.
+2. Each failed check becomes an item: run `tricycle goal add <spec id> "<outcome>" --verify "<cmd>"`. The proof command shows that the check passes.
+3. Resume the checklist section. A new push needs fresh approval (step 3).
+4. End the loop when the checks pass and `tricycle goal check <spec id>` prints `GOAL MET`. Then go to step 5.
 
 ### 5. Merge (if auto_merge is true)
 
@@ -230,6 +309,7 @@ After you check that the merge happened:
 1. Delete the scratch directory `specs/{branch}/` (local testing evidence), if it exists. The spec itself stays: in repo mode it is committed under `spec.dir`. In obsidian mode it stays in the vault and is not part of the commit. With `spec.obsidian.done: move`, move the note to `<spec.dir>/done` with the `obsidian` server.
 2. If in a worktree (`.git` is a file), note that the worktree-cleanup block (if active) handles worktree removal separately.
 3. If NOT in a worktree, switch back to the base branch and delete the feature branch locally.
+4. Run `tricycle goal clear`. It removes the active-goal mark.
 
 ### 7. Error handling
 
