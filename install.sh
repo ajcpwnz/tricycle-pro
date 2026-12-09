@@ -4,6 +4,16 @@ set -euo pipefail
 # Usage:
 #   One-off:  curl -sL https://github.com/ajcpwnz/tricycle-pro/raw/main/install.sh | bash -s init --preset single-app
 #   Install:  curl -sL https://github.com/ajcpwnz/tricycle-pro/raw/main/install.sh | bash -s -- --install [target-path]
+#
+# Install over an existing target replaces the whole tree: the tarball is
+# unpacked beside the target, validated, then swapped in. Files that the
+# tarball does not hold do not survive. A target that is a git checkout, or
+# a non-empty directory that is not a Tricycle Pro install, is refused.
+#
+# Environment:
+#   TRICYCLE_REPO     Tarball URL (default: the main branch on GitHub).
+#   TRICYCLE_BIN_DIR  Directory for the `tricycle` symlink. Default:
+#                     /usr/local/bin when writable, otherwise ~/.local/bin.
 
 TARBALL_URL="${TRICYCLE_REPO:-https://github.com/ajcpwnz/tricycle-pro/archive/main.tar.gz}"
 DEFAULT_INSTALL_PATH="$HOME/.tricycle-pro"
@@ -41,6 +51,10 @@ add_to_path() {
   local rc_file
   rc_file=$(detect_shell_rc)
   local export_line="export PATH=\"$bin_dir:\$PATH\""
+  # fish does not read the bash export syntax.
+  case "$rc_file" in
+    */config.fish) export_line="fish_add_path \"$bin_dir\"" ;;
+  esac
 
   # Already on PATH — nothing to do
   case ":$PATH:" in
@@ -54,6 +68,7 @@ add_to_path() {
   fi
 
   # Append to rc file
+  mkdir -p "$(dirname "$rc_file")"
   printf '\n# Tricycle Pro\n%s\n' "$export_line" >> "$rc_file"
   export PATH="$bin_dir:$PATH"
   echo "Added $bin_dir to PATH in $rc_file"
@@ -63,13 +78,68 @@ if [ "${1:-}" = "--install" ]; then
   # ─── Install mode ────────────────────────────────────────────────────────
   TARGET="${2:-$DEFAULT_INSTALL_PATH}"
 
+  [ "$TARGET" != "/" ] && TARGET="${TARGET%/}"
+  [ -n "$TARGET" ] || error "The install target is empty."
+
+  if [ -e "$TARGET/.git" ]; then
+    error "$TARGET is a git checkout. Use \"git pull\" there instead."
+  fi
+  if [ -e "$TARGET" ] && [ ! -d "$TARGET" ]; then
+    error "$TARGET exists and is not a directory."
+  fi
+  # The swap deletes the old tree, so it must be an install of this tool.
+  if [ -d "$TARGET" ] && [ ! -f "$TARGET/bin/tricycle" ] && [ -n "$(ls -A "$TARGET")" ]; then
+    error "$TARGET is not empty and is not a Tricycle Pro install. Nothing changed."
+  fi
+
   echo "Installing Tricycle Pro to $TARGET..."
-  mkdir -p "$TARGET"
-  fetch_tarball "$TARGET"
-  chmod +x "$TARGET/bin/tricycle"
+  mkdir -p "$(dirname "$TARGET")"
+
+  # Unpack beside the target (same filesystem, so each mv is a rename),
+  # validate the new tree, then swap. The old tree stays untouched until
+  # the new tree is known to be good.
+  NEW_TREE="$TARGET.new.$$"
+  OLD_TREE="$TARGET.old.$$"
+  TARBALL=$(mktemp)
+  install_fail() {
+    rm -rf "$NEW_TREE"
+    rm -f "$TARBALL"
+    error "$*"
+  }
+
+  curl -fsSL "$TARBALL_URL" -o "$TARBALL" || install_fail "Could not download $TARBALL_URL"
+  rm -rf "$NEW_TREE"
+  mkdir "$NEW_TREE" || install_fail "Could not create $NEW_TREE."
+  tar xzf "$TARBALL" -C "$NEW_TREE" --strip-components=1 2>/dev/null \
+    || install_fail "Could not unpack the tarball. Nothing changed."
+  rm -f "$TARBALL"
+
+  [ -f "$NEW_TREE/bin/tricycle" ] \
+    || install_fail "The tarball has no bin/tricycle. Nothing changed."
+  [ -n "$(tr -d '[:space:]' < "$NEW_TREE/VERSION" 2>/dev/null || true)" ] \
+    || install_fail "The tarball has no VERSION. Nothing changed."
+  bash -n "$NEW_TREE/bin/tricycle" 2>/dev/null \
+    || install_fail "bin/tricycle in the tarball has a syntax error. Nothing changed."
+  chmod +x "$NEW_TREE/bin/tricycle"
+
+  if [ -d "$TARGET" ]; then
+    mv "$TARGET" "$OLD_TREE" || install_fail "Could not move $TARGET aside. Nothing changed."
+    if ! mv "$NEW_TREE" "$TARGET"; then
+      mv "$OLD_TREE" "$TARGET" || echo "Error: the old tree is at $OLD_TREE. Move it back to $TARGET." >&2
+      install_fail "Could not put the new tree in place. The old tree is restored."
+    fi
+    rm -rf "$OLD_TREE"
+  else
+    mv "$NEW_TREE" "$TARGET" || install_fail "Could not create $TARGET."
+  fi
 
   # Try to symlink to a dir already on PATH, otherwise add to PATH via shell rc
-  if [ -w /usr/local/bin ]; then
+  if [ -n "${TRICYCLE_BIN_DIR:-}" ]; then
+    mkdir -p "$TRICYCLE_BIN_DIR"
+    ln -sf "$TARGET/bin/tricycle" "$TRICYCLE_BIN_DIR/tricycle"
+    echo "Symlinked to $TRICYCLE_BIN_DIR/tricycle"
+    add_to_path "$TRICYCLE_BIN_DIR"
+  elif [ -w /usr/local/bin ]; then
     ln -sf "$TARGET/bin/tricycle" /usr/local/bin/tricycle
     echo "Symlinked to /usr/local/bin/tricycle"
   elif [ -d "$HOME/.local/bin" ]; then

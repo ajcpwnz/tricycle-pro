@@ -17,7 +17,7 @@ trc is opt-in. A developer who never runs a trc command still works with the pro
 
 ```bash
 # Install
-curl -fsSL https://raw.githubusercontent.com/ajcpwnz/tricycle-pro/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ajcpwnz/tricycle-pro/main/install.sh | bash -s -- --install
 
 # Initialize a project
 tricycle init
@@ -388,8 +388,14 @@ tricycle goal skip <id> <item> --ground gone|covered-by:<item> --proof "<cmd>"  
 tricycle goal approve|reject <id> <item>...   # Record the user's decision on a skip or a manual proof
 tricycle goal clear                 # Remove the active-goal mark
 tricycle update [--dry-run]         # Overwrite core files, remove dropped ones, re-assemble
+tricycle update --all [--dry-run] [--worktrees] [--force]   # Update each registered project
+tricycle projects [--json]          # List each registered project with its toolkit version
+tricycle projects scan [<dir>...]   # Register the projects below <dir> (default: the home directory)
+tricycle projects forget <path>     # Remove one project from the registry
+tricycle -C <dir> <command>         # Run the command as if started in <dir>
 tricycle dogfood [--yes]            # Mirror core/ into this repo, remove dropped copies (tricycle-pro only)
-tricycle update-self                # Update CLI itself
+tricycle update-self                # Replace the CLI with the newest version
+tricycle update-self --check        # Compare the installed and the newest version, change nothing
 tricycle validate                   # Validate configuration
 tricycle graphify <sub>             # Manage optional graphify integration
 ```
@@ -401,6 +407,50 @@ The last line of `tricycle goal check` is the verdict:
 | `GOAL MET <id> base=<hash> head=<sha>` | 0 | Each item is done. |
 | `GOAL MET, <n> PENDING USER <id> ...` | 2 | Skips or manual proofs wait for the user. |
 | `GOAL NOT MET <id> ... open=<n>` | 1 | An item is open, or a baseline item is missing or changed. |
+
+## Upgrade and Uninstall
+
+The installer puts the toolkit in `~/.tricycle-pro` and a `tricycle` symlink on your `PATH`.
+
+**Upgrade the CLI:**
+
+```bash
+tricycle update-self --check   # compare versions
+tricycle update-self           # replace the toolkit
+tricycle projects              # see which projects are behind
+```
+
+- `update-self` replaces the whole toolkit directory. It keeps no file from the old version.
+- It checks the new version before the swap. A broken download leaves the old version in place.
+- It refuses a lower version. Use `--force` to install it.
+- `--force` also installs the same version again. Use it once after an upgrade from 1.2.0 or older, to remove old files.
+- It refuses a toolkit that is a git checkout. Use `git pull` there.
+- The project registry is in `~/.config/tricycle/projects`, outside the toolkit, so the upgrade keeps it.
+
+**Uninstall:**
+
+```bash
+rm -rf ~/.tricycle-pro
+rm "$(command -v tricycle)"
+rm -rf ~/.config/tricycle
+```
+
+Then remove the `# Tricycle Pro` lines from your shell rc file, if the installer added them.
+The files in your projects stay. Delete `.trc/`, `.tricycle.lock`, `tricycle.config.yml` and the `trc.*` files under `.claude/` to remove them.
+
+## Many projects on one machine
+
+One `tricycle` binary serves every project on the machine. The registry file `~/.config/tricycle/projects` holds one project path per line.
+
+- Each command that reads `tricycle.config.yml` registers its project. `tricycle projects scan` registers the projects below the home directory.
+- A project below a temp directory is registered only by `tricycle projects scan <dir>`.
+- `tricycle projects` shows the kind, the toolkit version, the files behind and the local edits of each project.
+- `tricycle update --all` updates each registered project in turn. It never commits, pushes or stashes.
+- It skips a linked worktree, because the worktree gets the files when its base branch is merged. `--worktrees` includes it.
+- It skips a project with uncommitted changes in `.claude` or `.trc`. `--force` includes it.
+- It skips the toolkit repo. Use `tricycle dogfood` there.
+- A local edit is a managed file that differs from its lock checksum. `update` saves it to `.trc/local/backup/<UTC timestamp>/<path>` before the overwrite.
+- `TRICYCLE_REGISTRY` names a different registry file. `TRICYCLE_NO_REGISTRY=1` stops registration.
 
 ## Generated Files Are Never Hand-Edited
 
@@ -414,7 +464,7 @@ Every file below is an output. A hand edit to one is discarded the next time its
 | `.claude/commands/trc.*.md` | `tricycle assemble` (also run by `update`) | custom blocks in `.trc/blocks/custom/`, `workflow.blocks` in `tricycle.config.yml` |
 | Core copies in `.trc/`, `.claude/hooks/`, `.claude/skills/` | `tricycle update` | upstream `core/` in tricycle-pro |
 
-`tricycle update` overwrites every core copy that differs from core and removes the copies core no longer ships. A repo-specific need goes into the config, a custom block, or a repo-owned hook script, never into a core copy or an output.
+`tricycle update` overwrites every core copy that differs from core and removes the copies core no longer ships. It first saves each local edit below `.trc/local/backup/`. A repo-specific need goes into the config, a custom block, or a repo-owned hook script, never into a core copy or an output.
 
 ## Configuration
 

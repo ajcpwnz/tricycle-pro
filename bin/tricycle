@@ -22,6 +22,7 @@ source "$SCRIPT_DIR/lib/template_engine.sh"
 source "$SCRIPT_DIR/lib/assemble.sh"
 source "$SCRIPT_DIR/lib/status.sh"
 source "$SCRIPT_DIR/lib/goal.sh"
+source "$SCRIPT_DIR/lib/projects.sh"
 
 detect_sha256
 
@@ -44,12 +45,34 @@ TRICYCLE_MANAGED_PATHS=(
   "core/agents:.claude/agents"
 )
 
+# The files that `update` builds from blocks and config. The lock holds the
+# checksum of what the last run wrote for each.
+TRICYCLE_GENERATED_PATHS=(
+  ".claude/commands/trc.plan.md"
+  ".claude/commands/trc.implement.md"
+  ".claude/settings.json"
+)
+
+# -C <dir>: run as if started in <dir>. Only valid before every other argument.
+while [ "${1:-}" = "-C" ]; do
+  if [ -z "${2:-}" ] || [ ! -d "$2" ]; then
+    error "Directory not found: ${2:-}"
+    exit 1
+  fi
+  cd "$2"
+  CWD="$(pwd)"
+  shift 2
+done
+
 PRESET=""
 DRY_RUN=0
 HELP=0
 SHOW_VERSION=0
 STATUS_JSON=0
 DOGFOOD_YES=0
+UPDATE_ALL=0
+UPDATE_WORKTREES=0
+UPDATE_FORCE=0
 POSITIONALS=()
 
 while [ $# -gt 0 ]; do
@@ -73,6 +96,37 @@ while [ $# -gt 0 ]; do
     # `tricycle goal …` parses its own flags (--verify, --manual, --ground,
     # --proof, --force, --json). As the first word it takes every later arg.
     goal)
+      if [ "${#POSITIONALS[@]}" -eq 0 ]; then
+        POSITIONALS+=("$1"); shift
+        while [ $# -gt 0 ]; do POSITIONALS+=("$1"); shift; done
+        break
+      fi
+      POSITIONALS+=("$1"); shift
+      ;;
+    # `tricycle update …` parses its own flags (--all, --worktrees, --force,
+    # --dry-run). As the first word it takes every later arg.
+    update)
+      if [ "${#POSITIONALS[@]}" -eq 0 ]; then
+        POSITIONALS+=("$1"); shift
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --all) UPDATE_ALL=1 ;;
+            --worktrees) UPDATE_WORKTREES=1 ;;
+            --force) UPDATE_FORCE=1 ;;
+            --dry-run) DRY_RUN=1 ;;
+            -h|--help) HELP=1 ;;
+            -*) error "Unknown option: $1"; exit 1 ;;
+            *) POSITIONALS+=("$1") ;;
+          esac
+          shift
+        done
+        break
+      fi
+      POSITIONALS+=("$1"); shift
+      ;;
+    # `tricycle update-self …` parses its own flags (--check, --force).
+    # As the first word it takes every later arg.
+    update-self)
       if [ "${#POSITIONALS[@]}" -eq 0 ]; then
         POSITIONALS+=("$1"); shift
         while [ $# -gt 0 ]; do POSITIONALS+=("$1"); shift; done
@@ -104,7 +158,11 @@ Usage:
   tricycle add <module>               Add optional module (worktree, qa, ci-watch, mcp, memory)
   tricycle generate <target>          Generate files (claude-md, settings, gitignore, mcp)
   tricycle update [--dry-run]  Overwrite core files, remove dropped ones, re-assemble commands
-  tricycle update-self                Update the tricycle CLI itself
+  tricycle update --all [--dry-run] [--worktrees] [--force]  Update each registered project
+  tricycle projects [--json]          List each registered project with its toolkit version
+  tricycle projects scan [<dir>...]   Register the projects below <dir> (default: the home directory)
+  tricycle projects forget <path>     Remove one project from the registry
+  tricycle update-self [--check] [--force]  Replace the tricycle CLI with the newest version (--check only compares)
   tricycle dogfood [--yes]            Mirror this repo's core/ into .trc/ and .claude/ (contributor-only)
   tricycle assemble [--dry-run]        Assemble commands from blocks based on workflow config
   tricycle skills list                 List installed skills with source and status
@@ -114,6 +172,7 @@ Usage:
   tricycle graphify <sub>              Manage graphify integration (status|install|bootstrap|refresh|mcp-start|mcp-stop)
 
 Options:
+  -C <dir>            Run as if started in <dir> (must be the first argument)
   --preset <name>     Use a preset configuration (monorepo-turborepo, nextjs-prisma, single-app)
   --dry-run           Show what would change without making changes
   -y, --yes           Apply changes (used by \`tricycle dogfood\`; default is dry-run)
@@ -214,6 +273,8 @@ YAML
     CONFIG_DATA=$(parse_yaml "$CWD/tricycle.config.yml")
   fi
 
+  registry_add "$CWD" || true
+
   # When stealth mode is enabled, write ignore rules BEFORE installing files
   local init_stealth
   init_stealth=$(cfg_get "stealth.enabled") || true
@@ -264,6 +325,8 @@ YAML
   cmd_generate_settings
   cmd_generate_gitignore
 
+  lock_set ".claude/settings.json" "$(sha256_file "$CWD/.claude/settings.json")"
+  LOCK_TOOLKIT="$VERSION"
   save_lock
 
   echo ""
@@ -355,7 +418,7 @@ cmd_generate() {
 
   case "$target" in
     claude-md) cmd_generate_claude_md ;;
-    settings) cmd_generate_settings ;;
+    settings) cmd_generate_settings; lock_record_generated ".claude/settings.json" ;;
     gitignore) cmd_generate_gitignore ;;
     mcp) cmd_generate_mcp ;;
     *)
@@ -436,6 +499,8 @@ hooks_rows_to_json() {
 }
 
 cmd_generate_settings() {
+  # `tricycle update` sets SETTINGS_OUT_DIR to generate into a stage directory.
+  local out="${SETTINGS_OUT_DIR:-$CWD}"
   local perms=()
   perms+=("Edit" "Write")
   perms+=("Bash(git:*)" "Bash(cd:*)" "Bash(ls:*)" "Bash(cp:*)" "Bash(mkdir:*)")
@@ -496,11 +561,11 @@ cmd_generate_settings() {
   case "$chat_mode" in
     "") ;;
     caveman|ultracave|megacave|off)
-      printf '{\n  "defaultMode": "%s"\n}\n' "$chat_mode" > "$CWD/.caveman.json.tmp.$$"
-      if cmp -s "$CWD/.caveman.json.tmp.$$" "$CWD/.caveman.json"; then
-        rm -f "$CWD/.caveman.json.tmp.$$"
+      printf '{\n  "defaultMode": "%s"\n}\n' "$chat_mode" > "$out/.caveman.json.tmp.$$"
+      if cmp -s "$out/.caveman.json.tmp.$$" "$out/.caveman.json"; then
+        rm -f "$out/.caveman.json.tmp.$$"
       else
-        mv -f "$CWD/.caveman.json.tmp.$$" "$CWD/.caveman.json"
+        mv -f "$out/.caveman.json.tmp.$$" "$out/.caveman.json"
         info "WRITE .caveman.json"
       fi
       ;;
@@ -549,17 +614,17 @@ cmd_generate_settings() {
 
   # Write .session-context.conf and add SessionStart hook (only if files to inject)
   if [ -n "$conf_lines" ]; then
-    mkdir -p "$CWD/.claude/hooks"
+    mkdir -p "$out/.claude/hooks"
     # Optional truncation cap: context.session_start.max_chars -> "# max_chars: N"
     # directive the hook reads. Omitted when unset (hook uses its high default).
     local max_chars_line="" mc
     mc=$(cfg_get_or "context.session_start.max_chars" "")
     case "$mc" in ''|*[!0-9]*) : ;; *) max_chars_line="# max_chars: ${mc}"$'\n' ;; esac
-    printf '# Auto-generated by tricycle generate settings\n%s%s\n' "$max_chars_line" "$conf_lines" > "$CWD/.claude/hooks/.session-context.conf.tmp.$$"
-    if cmp -s "$CWD/.claude/hooks/.session-context.conf.tmp.$$" "$CWD/.claude/hooks/.session-context.conf"; then
-      rm -f "$CWD/.claude/hooks/.session-context.conf.tmp.$$"
+    printf '# Auto-generated by tricycle generate settings\n%s%s\n' "$max_chars_line" "$conf_lines" > "$out/.claude/hooks/.session-context.conf.tmp.$$"
+    if cmp -s "$out/.claude/hooks/.session-context.conf.tmp.$$" "$out/.claude/hooks/.session-context.conf"; then
+      rm -f "$out/.claude/hooks/.session-context.conf.tmp.$$"
     else
-      mv -f "$CWD/.claude/hooks/.session-context.conf.tmp.$$" "$CWD/.claude/hooks/.session-context.conf"
+      mv -f "$out/.claude/hooks/.session-context.conf.tmp.$$" "$out/.claude/hooks/.session-context.conf"
       info "WRITE .claude/hooks/.session-context.conf"
     fi
 
@@ -592,14 +657,14 @@ cmd_generate_settings() {
 ENDJSON
 )
 
-  mkdir -p "$CWD/.claude"
+  mkdir -p "$out/.claude"
   # Write then rename: a running session never reads a half-written file.
   # An unchanged file is not written again.
-  printf '%s\n' "$settings_json" > "$CWD/.claude/settings.json.tmp.$$"
-  if cmp -s "$CWD/.claude/settings.json.tmp.$$" "$CWD/.claude/settings.json"; then
-    rm -f "$CWD/.claude/settings.json.tmp.$$"
+  printf '%s\n' "$settings_json" > "$out/.claude/settings.json.tmp.$$"
+  if cmp -s "$out/.claude/settings.json.tmp.$$" "$out/.claude/settings.json"; then
+    rm -f "$out/.claude/settings.json.tmp.$$"
   else
-    mv -f "$CWD/.claude/settings.json.tmp.$$" "$CWD/.claude/settings.json"
+    mv -f "$out/.claude/settings.json.tmp.$$" "$out/.claude/settings.json"
     info "WRITE .claude/settings.json"
   fi
 }
@@ -930,72 +995,83 @@ cmd_generate_mcp() {
   info "WRITE .mcp.json"
 }
 
-cmd_update() {
-  load_config
+is_generated_path() {
+  local g
+  for g in "${TRICYCLE_GENERATED_PATHS[@]}"; do
+    [ "$g" = "$1" ] && return 0
+  done
+  return 1
+}
+
+# lock_record_generated <rel path>... — after `assemble` or `generate settings`,
+# record in the lock what the command wrote. Without a lock, do nothing.
+lock_record_generated() {
+  [ -f "$CWD/.tricycle.lock" ] || return 0
   load_lock
+  local rel
+  for rel in "$@"; do
+    if [ -f "$CWD/$rel" ]; then lock_set "$rel" "$(sha256_file "$CWD/$rel")"; fi
+  done
+  save_lock
+}
 
-  if [ $DRY_RUN -eq 1 ]; then
-    echo ""
-    echo "[DRY RUN] Showing what would change:"
-    echo ""
-  else
-    echo ""
-    echo "Updating Tricycle Pro files..."
-    echo ""
+# plan_file <src path or -> <dest rel path> — print the action for one file.
+plan_file() {
+  local src="$1" dest_rel_path="$2" cmp_src="${3:-$1}"
+  if [ ! -f "$CWD/$dest_rel_path" ]; then
+    printf 'ADD\t%s\t%s\n' "$dest_rel_path" "$src"
+  elif ! cmp -s "$cmp_src" "$CWD/$dest_rel_path"; then
+    if file_edited "$dest_rel_path"; then
+      printf 'OVERWRITE\t%s\t%s\n' "$dest_rel_path" "$src"
+    else
+      printf 'UPDATE\t%s\t%s\n' "$dest_rel_path" "$src"
+    fi
+  elif ! lock_has "$dest_rel_path"; then
+    printf 'ADOPT\t%s\t%s\n' "$dest_rel_path" "$src"
   fi
+  return 0
+}
 
-  local updated=0 added=0 adopted=0 removed=0
-
-  local src_rel dest_rel
+# update_plan — classify every managed file. Prints one line per file that
+# `update` would change: "<ACTION>\t<dest rel path>\t<src path>". Actions: ADD,
+# UPDATE, OVERWRITE (a local edit), ADOPT, REMOVE, REMOVE_EDIT (a local edit).
+# The src of a skill file is "-": install_skills writes it. Changes nothing.
+# Needs CONFIG_DATA and LOCK_FILES.
+update_plan() {
+  local mapping src_rel dest_rel src_dir src_path entry dest_rel_path
   for mapping in "${TRICYCLE_MANAGED_PATHS[@]}"; do
     src_rel="${mapping%%:*}"
     dest_rel="${mapping#*:}"
-    local src_dir="$TOOLKIT_ROOT/$src_rel"
+    src_dir="$TOOLKIT_ROOT/$src_rel"
     [ -d "$src_dir" ] || continue
 
     while IFS= read -r src_path; do
-      local entry="${src_path#"$src_dir"/}"
-      local dest_rel_path="$dest_rel/$entry"
-      local dest_path="$CWD/$dest_rel_path"
+      entry="${src_path#"$src_dir"/}"
+      dest_rel_path="$dest_rel/$entry"
       if [ "$src_rel" = "core/hooks" ] && ! core_hook_wanted "${entry%.sh}"; then
         if lock_has "$dest_rel_path"; then
-          if [ $DRY_RUN -eq 1 ]; then info "REMOVE $dest_rel_path"; else rm -f "$dest_path"; lock_remove "$dest_rel_path"; info "REMOVE $dest_rel_path"; fi
-          removed=$((removed + 1))
+          if file_edited "$dest_rel_path"; then
+            printf 'REMOVE_EDIT\t%s\t-\n' "$dest_rel_path"
+          else
+            printf 'REMOVE\t%s\t-\n' "$dest_rel_path"
+          fi
         fi
         continue
       fi
-      local new_content new_checksum
-      new_content=$(cat "$src_path")
-      new_checksum=$(sha256_str "$new_content")
-
       # The assembler writes trc.plan.md and trc.implement.md from blocks and
-      # config after this loop. A copy of core's assembly is not written first.
-      case "$dest_rel_path" in
-        .claude/commands/trc.plan.md|.claude/commands/trc.implement.md)
-          if [ -f "$dest_path" ]; then lock_has "$dest_rel_path" || lock_set "$dest_rel_path" "$new_checksum"; continue; fi ;;
-      esac
-
-      if [ ! -f "$dest_path" ]; then
-        if [ $DRY_RUN -eq 1 ]; then info "ADD $dest_rel_path"; else install_file "$src_path" "$dest_rel_path"; fi
-        added=$((added + 1))
-      elif ! cmp -s "$src_path" "$dest_path"; then
-        # Core copies are outputs: a local edit is overwritten. Repo-specific
-        # changes belong in custom blocks and tricycle.config.yml.
-        if [ $DRY_RUN -eq 1 ]; then info "UPDATE $dest_rel_path"; else install_file "$src_path" "$dest_rel_path"; fi
-        updated=$((updated + 1))
-      elif ! lock_has "$dest_rel_path"; then
-        if [ $DRY_RUN -eq 1 ]; then info "ADOPT $dest_rel_path"; else lock_set "$dest_rel_path" "$new_checksum"; fi
-        adopted=$((adopted + 1))
-      fi
+      # config. A copy of core's assembly is not written.
+      if is_generated_path "$dest_rel_path"; then continue; fi
+      plan_file "$src_path" "$dest_rel_path"
     done < <(find "$src_dir" -type f | sort)
   done
 
   # Managed files whose core source no longer exists are removed. A file that
   # a module installed (`tricycle add`) into the same directory is kept while
-  # the module still ships it.
-  local lpath ldest lsrc lrel lsub ldir
+  # the module still ships it. A generated file is never removed.
+  local lpath ldest lsrc lrel lsub
   while IFS=$'\t' read -r lpath _; do
     [ -n "$lpath" ] || continue
+    if is_generated_path "$lpath"; then continue; fi
     lsrc=""
     for mapping in "${TRICYCLE_MANAGED_PATHS[@]}"; do
       ldest="${mapping#*:}"
@@ -1011,16 +1087,149 @@ cmd_update() {
     if [ -n "$lsub" ] && compgen -G "$TOOLKIT_ROOT/modules/*/$lsub/$lrel" >/dev/null; then
       continue
     fi
-    if [ $DRY_RUN -eq 1 ]; then
-      info "REMOVE $lpath"
+    if file_edited "$lpath"; then
+      printf 'REMOVE_EDIT\t%s\t-\n' "$lpath"
     else
-      rm -f "$CWD/$lpath"; lock_remove "$lpath"; info "REMOVE $lpath"
-      # Delete the directories that the removal left empty.
-      ldir=$(dirname "$CWD/$lpath")
-      while [ "$ldir" != "$CWD" ] && rmdir "$ldir" 2>/dev/null; do ldir=$(dirname "$ldir"); done
+      printf 'REMOVE\t%s\t-\n' "$lpath"
     fi
-    removed=$((removed + 1))
   done <<< "$LOCK_FILES"
+
+  # Vendored skills. A disabled skill is not classified. SOURCE is generated.
+  local skills_src="$TOOLKIT_ROOT/core/skills" disabled=" " dc di=0 skill_path skill_name
+  [ -d "$skills_src" ] || return 0
+  dc=$(cfg_count "skills.disable")
+  while [ "$di" -lt "$dc" ]; do
+    disabled="${disabled}$(cfg_get "skills.disable.$di") "
+    di=$((di + 1))
+  done
+  for skill_path in "$skills_src"/*/; do
+    [ -d "$skill_path" ] || continue
+    skill_path="${skill_path%/}"
+    skill_name=$(basename "$skill_path")
+    case "$disabled" in *" $skill_name "*) continue ;; esac
+    while IFS= read -r src_path; do
+      plan_file "-" ".claude/skills/$skill_name/${src_path#"$skill_path"/}" "$src_path"
+    done < <(find "$skill_path" -type f ! -name SOURCE | sort)
+  done
+  return 0
+}
+
+# update_stage <stage dir> <plan> — build every generated output in the stage
+# directory: the commands from the blocks as they are after the update, and
+# settings.json. Writes nothing in the project. A failure here stops `update`
+# before the first write.
+update_stage() {
+  local stage="$1" plan="$2" action dest src
+  mkdir -p "$stage/blocks" "$stage/root/.claude/commands" "$stage/local-commands"
+  if [ -d "$CWD/.trc/blocks" ]; then cp -R "$CWD/.trc/blocks/." "$stage/blocks/"; fi
+  if [ -d "$TOOLKIT_ROOT/core/blocks" ]; then cp -R "$TOOLKIT_ROOT/core/blocks/." "$stage/blocks/"; fi
+  while IFS=$'\t' read -r action dest src; do
+    case "$action:$dest" in
+      REMOVE:.trc/blocks/*|REMOVE_EDIT:.trc/blocks/*) rm -f "$stage/blocks/${dest#.trc/blocks/}" ;;
+    esac
+  done <<< "$plan"
+
+  (
+    DRY_RUN=0
+    ASSEMBLE_BLOCKS_DIR="$stage/blocks"
+    ASSEMBLE_OUTPUT_DIR="$stage/root/.claude/commands"
+    ASSEMBLE_LOCAL_OUTPUT_DIR="$stage/local-commands"
+    cmd_assemble
+  ) > "$stage/assemble.out"
+  (
+    SETTINGS_OUT_DIR="$stage/root"
+    cmd_generate_settings
+  ) > /dev/null
+}
+
+# update_write_staged <stage file> <rel path> — replace the project file with
+# the staged one. Write then rename, so a session never reads a partial file.
+update_write_staged() {
+  mkdir -p "$(dirname "$CWD/$2")"
+  cp "$1" "$CWD/$2.tmp.$$"
+  mv -f "$CWD/$2.tmp.$$" "$CWD/$2"
+}
+
+cmd_update() {
+  load_config
+  load_lock
+
+  if [ $DRY_RUN -eq 1 ]; then
+    echo ""
+    echo "[DRY RUN] Showing what would change:"
+    echo ""
+  else
+    echo ""
+    echo "Updating Tricycle Pro files..."
+    echo ""
+  fi
+
+  local updated=0 added=0 adopted=0 removed=0 would_backup=0
+
+  # A lock from an older version holds legacy checksums. Give each unchanged
+  # file its new checksum, so it never reads as a local edit.
+  local scan plan
+  scan=$(set -e; lock_scan)
+  lock_apply_scan "$scan"
+  plan=$(set -e; update_plan)
+
+  # Fail before write: build the generated outputs in a stage directory. A
+  # missing custom block or a bad config value stops the update here.
+  local stage stage_rc
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/tricycle-update-XXXXXX")
+  set +e
+  ( set -e; update_stage "$stage" "$plan" ) 2> "$stage/errors"
+  stage_rc=$?
+  set -e
+  if [ "$stage_rc" -ne 0 ]; then
+    cat "$stage/errors" >&2
+    rm -rf "$stage"
+    error "update stopped before the first write. No file changed."
+    exit 1
+  fi
+  [ -s "$stage/errors" ] && cat "$stage/errors" >&2
+
+  local action dest src saved ldir
+  while IFS=$'\t' read -r action dest src; do
+    [ -n "$action" ] || continue
+    case "$action" in
+      ADD)
+        if [ $DRY_RUN -eq 1 ]; then info "ADD $dest"; elif [ "$src" != "-" ]; then install_file "$src" "$dest"; fi
+        added=$((added + 1))
+        ;;
+      UPDATE)
+        # Core copies are outputs. Repo-specific changes belong in custom
+        # blocks and tricycle.config.yml.
+        if [ $DRY_RUN -eq 1 ]; then info "UPDATE $dest"; elif [ "$src" != "-" ]; then install_file "$src" "$dest"; fi
+        updated=$((updated + 1))
+        ;;
+      OVERWRITE)
+        # A local edit: install_file saves a copy before it overwrites.
+        if [ $DRY_RUN -eq 1 ]; then info "Would: OVERWRITE $dest (local edit)"; elif [ "$src" != "-" ]; then install_file "$src" "$dest"; fi
+        updated=$((updated + 1))
+        would_backup=$((would_backup + 1))
+        ;;
+      ADOPT)
+        if [ $DRY_RUN -eq 1 ]; then info "ADOPT $dest"; elif [ "$src" != "-" ]; then lock_set "$dest" "$(sha256_file "$src")"; fi
+        adopted=$((adopted + 1))
+        ;;
+      REMOVE|REMOVE_EDIT)
+        if [ $DRY_RUN -eq 1 ]; then
+          if [ "$action" = "REMOVE_EDIT" ]; then info "REMOVE $dest (local edit)"; else info "REMOVE $dest"; fi
+        else
+          saved=""
+          if [ "$action" = "REMOVE_EDIT" ]; then backup_file "$dest"; saved="$BACKUP_LAST"; fi
+          rm -f "$CWD/$dest"; lock_remove "$dest"
+          info "REMOVE $dest${saved:+ (local edit saved to $saved)}"
+          # Delete the directories that the removal left empty.
+          ldir=$(dirname "$CWD/$dest")
+          while [ "$ldir" != "$CWD" ] && rmdir "$ldir" 2>/dev/null; do ldir=$(dirname "$ldir"); done
+        fi
+        removed=$((removed + 1))
+        [ "$action" = "REMOVE_EDIT" ] && would_backup=$((would_backup + 1))
+        ;;
+    esac
+  done <<< "$plan"
 
   # Update vendored skills (with disable filtering)
   if [ $DRY_RUN -eq 0 ]; then
@@ -1049,20 +1258,66 @@ cmd_update() {
     done
   fi
 
+  # .claude/commands/trc.*.md are assembly output, and settings.json registers
+  # the hooks. Both come from the stage directory. A hand edit to one of them
+  # is saved before the new content replaces it.
   if [ $DRY_RUN -eq 0 ]; then
-    save_lock
-    # .claude/commands/trc.*.md are assembly output: rebuild them from blocks.
     echo ""
-    cmd_assemble
-    # settings.json registers the hooks. Regenerate it, so that it never
-    # points to a hook that this update removed.
-    cmd_generate_settings
+    cat "$stage/assemble.out"
+  fi
+  local rel staged
+  for rel in "${TRICYCLE_GENERATED_PATHS[@]}"; do
+    staged="$stage/root/$rel"
+    [ -f "$staged" ] || continue
+    if [ ! -f "$CWD/$rel" ]; then
+      if [ $DRY_RUN -eq 1 ]; then info "ADD $rel"; else update_write_staged "$staged" "$rel"; info "WRITE $rel"; fi
+      added=$((added + 1))
+    elif ! cmp -s "$staged" "$CWD/$rel"; then
+      if file_edited "$rel"; then
+        if [ $DRY_RUN -eq 1 ]; then
+          info "Would: OVERWRITE $rel (local edit)"
+        else
+          backup_file "$rel"
+          update_write_staged "$staged" "$rel"
+          info "OVERWRITE $rel (local edit saved to $BACKUP_LAST)"
+        fi
+        would_backup=$((would_backup + 1))
+      else
+        if [ $DRY_RUN -eq 1 ]; then info "UPDATE $rel"; else update_write_staged "$staged" "$rel"; info "WRITE $rel"; fi
+      fi
+      updated=$((updated + 1))
+    fi
+    [ $DRY_RUN -eq 1 ] || lock_set "$rel" "$(sha256_file "$CWD/$rel")"
+  done
+
+  if [ $DRY_RUN -eq 0 ]; then
+    # The other outputs of the settings generator, and the local overlay.
+    for rel in ".caveman.json" ".claude/hooks/.session-context.conf"; do
+      if [ -f "$stage/root/$rel" ] && ! cmp -s "$stage/root/$rel" "$CWD/$rel"; then
+        update_write_staged "$stage/root/$rel" "$rel"
+        info "WRITE $rel"
+      fi
+    done
+    for staged in "$stage/local-commands"/*; do
+      [ -f "$staged" ] || continue
+      rel=".trc/local/commands/$(basename "$staged")"
+      cmp -s "$staged" "$CWD/$rel" || update_write_staged "$staged" "$rel"
+    done
+  fi
+  rm -rf "$stage"
+
+  # The lock is the last write.
+  if [ $DRY_RUN -eq 0 ]; then
+    LOCK_TOOLKIT="$VERSION"
+    save_lock
   fi
 
-  local prefix=""
-  [ $DRY_RUN -eq 1 ] && prefix="Would: "
+  local prefix="" backed_up=$BACKUP_COUNT
+  [ $DRY_RUN -eq 1 ] && { prefix="Would: "; backed_up=$would_backup; }
+  local summary="${updated} updated, ${added} added, ${adopted} adopted, ${removed} removed"
+  [ "$backed_up" -gt 0 ] && summary="$summary, ${backed_up} backed up"
   echo ""
-  echo "${prefix}${updated} updated, ${added} added, ${adopted} adopted, ${removed} removed"
+  echo "${prefix}${summary}"
   echo ""
 }
 
@@ -1235,65 +1490,181 @@ cmd_goal() {
   goal_main ${POSITIONALS[@]+"${POSITIONALS[@]:1}"}
 }
 
+# Compare two dotted numeric versions. Prints -1, 0 or 1 (a < b, a = b, a > b).
+# Components compare as numbers, a missing component counts as 0, and a
+# leading "v" is ignored. A non-numeric component counts as 0.
+version_cmp() {
+  local a="${1#v}" b="${2#v}"
+  local i n x y
+  local -a pa pb
+  IFS=. read -r -a pa <<< "$a" || true
+  IFS=. read -r -a pb <<< "$b" || true
+  n=${#pa[@]}
+  [ "${#pb[@]}" -gt "$n" ] && n=${#pb[@]}
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    x="${pa[$i]:-0}"; y="${pb[$i]:-0}"
+    x="${x%%[!0-9]*}"; y="${y%%[!0-9]*}"
+    x=$((10#${x:-0})); y=$((10#${y:-0}))
+    if [ "$x" -lt "$y" ]; then echo "-1"; return 0; fi
+    if [ "$x" -gt "$y" ]; then echo "1"; return 0; fi
+    i=$((i + 1))
+  done
+  echo "0"
+}
+
 cmd_update_self() {
   local tarball_url="${TRICYCLE_REPO:-https://github.com/ajcpwnz/tricycle-pro/archive/main.tar.gz}"
+  local check=0 force=0 arg
+
+  for arg in ${POSITIONALS[@]+"${POSITIONALS[@]:1}"}; do
+    case "$arg" in
+      --check) check=1 ;;
+      --force) force=1 ;;
+      -h|--help) show_help; return 0 ;;
+      *) error "Unknown option for update-self: $arg"; exit 1 ;;
+    esac
+  done
 
   command -v curl >/dev/null 2>&1 || { error "curl is required for update-self."; exit 1; }
 
-  echo ""
-  echo "Checking for updates..."
-
-  local tmpdir
-  tmpdir=$(mktemp -d)
-
-  curl -sL "$tarball_url" | tar xz -C "$tmpdir" --strip-components=1
-
-  local remote_version="unknown"
-  if [ -f "$tmpdir/VERSION" ]; then
-    remote_version=$(cat "$tmpdir/VERSION" | tr -d '[:space:]')
+  # A git checkout is updated with git. The swap below would delete the
+  # clone, with its history and any local work.
+  if [ $check -eq 0 ] && [ -e "$TOOLKIT_ROOT/.git" ]; then
+    error "$TOOLKIT_ROOT is a git checkout. Use \"git pull\" there instead of update-self."
+    exit 1
   fi
 
-  if [ "$remote_version" = "$VERSION" ]; then
+  if [ $check -eq 0 ]; then
+    echo ""
+    echo "Checking for updates..."
+  fi
+
+  # The stage directory is outside the toolkit root. It holds the tarball,
+  # a throwaway unpack for the version read, and the finalize script.
+  local stage
+  stage=$(mktemp -d)
+  local tarball="$stage/src.tar.gz"
+
+  if ! curl -fsSL "$tarball_url" -o "$tarball"; then
+    rm -rf "$stage"
+    error "Could not download $tarball_url"
+    exit 1
+  fi
+
+  mkdir "$stage/peek"
+  if ! tar xzf "$tarball" -C "$stage/peek" --strip-components=1 2>/dev/null; then
+    rm -rf "$stage"
+    error "Could not unpack the downloaded tarball."
+    exit 1
+  fi
+
+  local remote_version=""
+  if [ -f "$stage/peek/VERSION" ]; then
+    remote_version=$(tr -d '[:space:]' < "$stage/peek/VERSION")
+  fi
+  rm -rf "$stage/peek"
+
+  if [ -z "$remote_version" ]; then
+    rm -rf "$stage"
+    error "The downloaded tarball has no VERSION. Nothing changed."
+    exit 1
+  fi
+
+  local order
+  order=$(version_cmp "$remote_version" "${VERSION:-0}")
+
+  if [ $check -eq 1 ]; then
+    rm -rf "$stage"
+    echo "installed: ${VERSION:-unknown}"
+    echo "available: ${remote_version}"
+    case "$order" in
+      0)  echo "up to date" ;;
+      1)  echo "update available" ;;
+      *)  echo "installed is newer" ;;
+    esac
+    return 0
+  fi
+
+  # --force installs the same version again. This removes the files that an
+  # older update-self, which merged the trees, left behind.
+  if [ "$order" = "0" ] && [ $force -eq 0 ]; then
     echo "Already up to date (v${VERSION})."
     echo ""
-    rm -rf "$tmpdir"
+    rm -rf "$stage"
     return 0
+  fi
+
+  if [ "$order" = "-1" ] && [ $force -eq 0 ]; then
+    rm -rf "$stage"
+    error "Available version v${remote_version} is lower than installed v${VERSION}. Nothing changed. Use --force to install v${remote_version}."
+    exit 1
   fi
 
   echo "Updating: v${VERSION:-unknown} → v${remote_version}"
 
-  # Hand the copy off to a standalone finalize script and `exec` into it,
-  # so the old bin/tricycle process is replaced BEFORE the rm -rf + cp -R
-  # over its own file tree. Without this, bash continues parsing the
-  # partially-overwritten script and emits "unexpected EOF" noise.
-  local finalize="$tmpdir/.tricycle-update-finalize.sh"
+  # Hand the swap off to a standalone finalize script and `exec` into it,
+  # so the old bin/tricycle process is replaced BEFORE its own file tree
+  # is replaced. Without this, bash continues parsing a script that is no
+  # longer there and emits "unexpected EOF" noise.
+  #
+  # The finalize script lives in the stage directory, outside the toolkit
+  # root, and uses no file from the tree that it replaces. It unpacks the
+  # tarball into a sibling of the toolkit root (same filesystem, so each
+  # mv is a rename), validates the new tree, then swaps the two trees.
+  # Files that upstream removed do not survive, and the root path stays
+  # the same, so a symlink on PATH stays valid.
+  local finalize="$stage/tricycle-update-finalize.sh"
   cat > "$finalize" <<'FINALIZE'
 #!/usr/bin/env bash
-set -e
-tmpdir="$1"
-toolkit_root="$2"
-remote_version="$3"
+set -u
 
-cp -R "$tmpdir/bin/" "$toolkit_root/bin/"
-cp "$tmpdir/VERSION" "$toolkit_root/VERSION"
-[ -f "$tmpdir/install.sh" ] && cp "$tmpdir/install.sh" "$toolkit_root/install.sh"
+main() {
+  local stage="$1" root="$2" remote_version="$3"
+  local tarball="$stage/src.tar.gz"
+  local new="$root.new.$$" old="$root.old.$$"
 
-for dir in core generators modules presets; do
-    if [ -d "$tmpdir/$dir" ]; then
-        rm -rf "$toolkit_root/$dir"
-        cp -R "$tmpdir/$dir" "$toolkit_root/$dir"
-    fi
-done
+  fail() {
+    echo "Error: $*" >&2
+    rm -rf "$new" "$stage"
+    exit 1
+  }
 
-chmod +x "$toolkit_root/bin/tricycle" "$toolkit_root/bin/lib/"*.sh
+  cd / 2>/dev/null || true
 
-rm -rf "$tmpdir"
+  rm -rf "$new"
+  mkdir "$new" || fail "Could not create $new. Nothing changed."
+  tar xzf "$tarball" -C "$new" --strip-components=1 2>/dev/null \
+    || fail "Could not unpack the update. Nothing changed."
 
-printf 'Updated to v%s.\n\n' "$remote_version"
+  # Validate the new tree before the old tree is touched.
+  [ -f "$new/bin/tricycle" ] \
+    || fail "The update has no bin/tricycle. Nothing changed."
+  [ -n "$(tr -d '[:space:]' < "$new/VERSION" 2>/dev/null)" ] \
+    || fail "The update has no VERSION. Nothing changed."
+  bash -n "$new/bin/tricycle" 2>/dev/null \
+    || fail "bin/tricycle in the update has a syntax error. Nothing changed."
+
+  chmod +x "$new/bin/tricycle"
+  chmod +x "$new/bin/lib/"*.sh 2>/dev/null || true
+
+  mv "$root" "$old" || fail "Could not move $root aside. Nothing changed."
+  if ! mv "$new" "$root"; then
+    mv "$old" "$root" || echo "Error: the old tree is at $old. Move it back to $root." >&2
+    fail "Could not put the new tree in place. The old tree is restored."
+  fi
+  rm -rf "$old" "$stage"
+
+  printf 'Updated to v%s.\n' "$remote_version"
+  printf 'Run tricycle projects to see which projects are behind.\n\n'
+}
+
+main "$@"
+exit 0
 FINALIZE
   chmod +x "$finalize"
 
-  exec "$finalize" "$tmpdir" "$TOOLKIT_ROOT" "$remote_version"
+  exec "$finalize" "$stage" "$TOOLKIT_ROOT" "$remote_version"
 }
 
 # ─── Dogfood (TRI-33) ────────────────────────────────────────────────────────
@@ -1477,6 +1848,7 @@ cmd_dogfood() {
     removed=$((removed + 1))
   done <<< "$to_remove_paths"
 
+  LOCK_TOOLKIT="$VERSION"
   save_lock
   echo ""
   echo "$created added, $written adopted, $removed removed."
@@ -1766,12 +2138,13 @@ fi
 case "$COMMAND" in
   init)        cmd_init ;;
   add)         cmd_add ;;
-  assemble)    cmd_assemble ;;
+  assemble)    cmd_assemble; [ $DRY_RUN -eq 1 ] || lock_record_generated ".claude/commands/trc.plan.md" ".claude/commands/trc.implement.md" ;;
   generate)    cmd_generate ;;
   skills)      cmd_skills ;;
   status)      cmd_status ;;
   goal)        cmd_goal ;;
-  update)      cmd_update ;;
+  update)      if [ $UPDATE_ALL -eq 1 ]; then cmd_update_all; else cmd_update; fi ;;
+  projects)    cmd_projects ;;
   update-self) cmd_update_self ;;
   dogfood)     cmd_dogfood ;;
   validate)    cmd_validate ;;
